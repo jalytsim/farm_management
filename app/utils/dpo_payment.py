@@ -10,8 +10,12 @@ from datetime import datetime
 
 class DPOPayment:
     def __init__(self):
-        self.company_token = "D56DE103-2570-4C0A-9A50-DD12EF18C5AA"
-        #self.company_token = "8D3DA73D-9D7F-4E09-96D4-3D44E7A83EA3"
+        # Company Token DPO : uniquement dans le .env (DPO_COMPANY_TOKEN), jamais
+        # dans le code. DPO peut exiger sa rotation (ex. 27/11/2026) : changer la
+        # valeur dans le .env puis `systemctl restart farm-management`.
+        self.company_token = (os.getenv("DPO_COMPANY_TOKEN") or "").strip()
+        if not self.company_token:
+            raise RuntimeError("DPO_COMPANY_TOKEN manquant dans le .env")
         # Le libellé « Service type » des reçus DPO est le NOM de ce service,
         # défini dans le back-office DPO (pas dans l'API). Pour afficher
         # « Nkusu Services », renommer le service 108375 chez DPO, ou en créer
