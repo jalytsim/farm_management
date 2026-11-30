@@ -806,7 +806,8 @@ def list_statements():
     user = load_current_user()
     if not user:
         return jsonify({"msg": "Account not found"}), 401
-    statements = _owned_query(user).all()
+    # Plus récentes d'abord (historique de la page DDS)
+    statements = _owned_query(user).order_by(EUDRStatement.created_at.desc()).all()
     results = []
     for s in statements:
         results.append({
@@ -825,6 +826,15 @@ def list_statements():
             "scientific_name": s.scientific_name,
             "common_name": s.common_name,
             "producers_json": s.producers_json,
+            # Historique : statut TRACES, codes de vérification et mesures (pour modifier / dupliquer)
+            "status": s.status,
+            "status_date": s.status_date,
+            "reference_number": s.reference_number,
+            "verification_code": s.verification_code,
+            "net_weight": s.net_weight,
+            "volume": s.volume,
+            "supplementary_unit": s.supplementary_unit,
+            "supplementary_unit_qualifier": s.supplementary_unit_qualifier,
             "created_at": s.created_at,
             "updated_at": s.updated_at
         })
