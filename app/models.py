@@ -1116,6 +1116,8 @@ class EcoProduct(db.Model):
     # la géolocalisation, le couvert forestier 2020 et le statut EUDR sur la
     # fiche produit, au lieu d'une simple promesse marketing.
     farm_id               = db.Column(db.String(50), db.ForeignKey('farm.farm_id'), nullable=True)
+    # Warehouse receipt of the lot: its grade and quality measurements are shown to buyers.
+    receipt_id            = db.Column(db.Integer, db.ForeignKey('warehousereceipt.id'), nullable=True, index=True)
     origin_country        = db.Column(db.String(100), nullable=True)
     is_deforestation_free = db.Column(db.Boolean, default=False)
     certification_labels  = db.Column(db.JSON, default=list)
@@ -1149,6 +1151,7 @@ class EcoProduct(db.Model):
     farm     = db.relationship('Farm', foreign_keys=[farm_id],
                                primaryjoin='EcoProduct.farm_id == Farm.farm_id',
                                uselist=False, viewonly=True)
+    receipt  = db.relationship('WarehouseReceipt', foreign_keys=[receipt_id])
  
     # ── Règles métier ────────────────────────────────────────────────────────
  
@@ -1220,6 +1223,7 @@ class EcoProduct(db.Model):
             'farmer_name': self.farmer_name,
             'harvest_year': self.harvest_year,
             'farm_id': self.farm_id,
+            'receipt_serial': self.receipt.serial if self.receipt else None,
  
             'altitude_m': self.altitude_m,
             'varietal': self.varietal,
@@ -1229,9 +1233,12 @@ class EcoProduct(db.Model):
  
             'is_active': self.is_active,
             'is_featured': self.is_featured,
+            # Lets the storefront flag new lots ("NEW") and list recent listings.
+            'date_created': self.date_created.isoformat() if self.date_created else None,
         }
         if with_traceability:
             data['traceability'] = self.traceability_dict()
+            data['quality'] = self.receipt.quality_dict() if self.receipt else None
         return data
  
     def traceability_dict(self):
@@ -1907,6 +1914,658 @@ class BidderSanction(db.Model):
         }
  
  
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  ADHÉSION À LA BOURSE (2tume Membership)
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#  Jusqu'ici l'identité légale d'un acheteur vivait dans AuctionRegistration,
+#  une ligne PAR VENTE : un importateur qui participe à cinq ventes refaisait
+#  cinq fois son KYC. Membership porte cette identité UNE fois, au niveau de la
+#  plateforme, avec une catégorie (trader, coopérative, entrepôt…), des
+#  documents vérifiés par un admin et une date de validité.
+#
+#  Une inscription à une enchère d'un membre approuvé et vérifié est approuvée
+#  d'office (voir routes/auction.py).
+#
+#  Catégories et documents sont PROVISOIRES : à valider avec la direction.
+#  Les modifier ici suffit, le front lit /api/membership/categories.
+# ══════════════════════════════════════════════════════════════════════════════
+
+MEMBERSHIP_DOC_TYPES = {
+    'certificate_of_incorporation': 'Certificate of incorporation / registration',
+    'id_document':                  'ID of the authorised representative',
+    'tax_certificate':              'Tax registration certificate',
+    'board_resolution':             'Board resolution appointing the representative',
+    'warehouse_licence':            'Warehouse operating licence',
+    'insurance_certificate':        'Insurance certificate (building and stock)',
+    'business_licence':             'Trading or business licence',
+    'member_list':                  'List of members (cooperatives)',
+    'financial_statement':          'Latest financial statement',
+    'other':                        'Other supporting document',
+}
+
+# required : sans eux, la candidature ne peut pas être soumise.
+# optional : proposés dans le formulaire, jamais bloquants.
+MEMBERSHIP_CATEGORIES = {
+    'trader': {
+        'label': 'Buyer / Trader',
+        'description': 'Companies and individuals who buy or sell lots on the exchange, at a fixed price or at auction.',
+        'entity_types': ('company', 'individual'),
+        'required_docs': ('id_document',),
+        'required_docs_company': ('certificate_of_incorporation',),
+        'optional_docs': ('tax_certificate', 'business_licence', 'board_resolution'),
+    },
+    'cooperative': {
+        'label': 'Cooperative / Farmer group',
+        'description': 'Cooperatives, SACCOs and farmer groups that deposit their members’ harvest in certified warehouses.',
+        'entity_types': ('company',),
+        'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (),
+        'optional_docs': ('member_list', 'tax_certificate'),
+    },
+    'warehouse_operator': {
+        'label': 'Warehouse operator',
+        'description': 'Operators who store, weigh and grade lots and issue warehouse receipts on the exchange.',
+        'entity_types': ('company',),
+        'required_docs': ('certificate_of_incorporation', 'warehouse_licence', 'insurance_certificate', 'id_document'),
+        'required_docs_company': (),
+        'optional_docs': ('financial_statement',),
+    },
+    'service_provider': {
+        'label': 'Agri service provider',
+        'description': 'Input suppliers, aggregators and extension providers working with networks of farmers.',
+        'entity_types': ('company',),
+        'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (),
+        'optional_docs': ('business_licence', 'tax_certificate'),
+    },
+    'financier': {
+        'label': 'Financier / Lender',
+        'description': 'Banks, microfinance institutions and lenders who finance lots against warehouse receipts.',
+        'entity_types': ('company',),
+        'required_docs': ('certificate_of_incorporation', 'business_licence', 'id_document'),
+        'required_docs_company': (),
+        'optional_docs': ('financial_statement', 'board_resolution'),
+    },
+}
+
+# draft -> submitted -> approved
+#                    -> rejected   (peut corriger et resoumettre)
+# approved -> suspended -> approved (réintégration)
+# approved -> expired               (valid_until dépassée, calculé)
+MEMBERSHIP_STATUSES = ('draft', 'submitted', 'approved', 'rejected', 'suspended')
+# Même vocabulaire que AuctionRegistration, pour que l'admin s'y retrouve.
+MEMBERSHIP_VERIFICATION = ('unverified', 'pending', 'verified', 'failed')
+MEMBERSHIP_DOC_STATUSES = ('pending', 'accepted', 'rejected')
+
+
+def membership_required_docs(category, entity_type):
+    conf = MEMBERSHIP_CATEGORIES.get(category) or {}
+    docs = list(conf.get('required_docs', ()))
+    if entity_type == 'company':
+        docs += [d for d in conf.get('required_docs_company', ()) if d not in docs]
+    return docs
+
+
+class Membership(db.Model):
+    """Adhésion d'un utilisateur à la bourse. Une seule par utilisateur."""
+    __tablename__ = 'membership'
+    __table_args__ = (
+        db.UniqueConstraint('user_id', name='uq_membership_user'),
+        {'mysql_engine': 'InnoDB'},
+    )
+
+    id       = db.Column(db.Integer, primary_key=True)
+    user_id  = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False)
+    category = db.Column(db.String(30), nullable=False, index=True)
+    # company | individual
+    entity_type = db.Column(db.String(20), nullable=False, default='company')
+
+    status              = db.Column(db.String(20), nullable=False, default='draft', index=True)
+    verification_status = db.Column(db.String(20), nullable=False, default='unverified')
+    # Attribué à la première approbation, ne change plus ensuite : MBR-000012.
+    member_number = db.Column(db.String(20), unique=True, nullable=True)
+
+    # ── Entité légale (mêmes champs que AuctionRegistration) ─────────────────
+    company_name             = db.Column(db.String(255), nullable=True)   # nom commercial
+    legal_name               = db.Column(db.String(255), nullable=True)   # raison sociale
+    registration_number      = db.Column(db.String(100), nullable=True)
+    tax_id                   = db.Column(db.String(100), nullable=True)
+    country_of_incorporation = db.Column(db.String(100), nullable=True)
+    business_address         = db.Column(db.String(500), nullable=True)
+    website                  = db.Column(db.String(255), nullable=True)
+
+    # ── Activité ─────────────────────────────────────────────────────────────
+    years_in_business = db.Column(db.Integer, nullable=True)
+    annual_volume_kg  = db.Column(db.Numeric(14, 2), nullable=True)
+    commodities       = db.Column(db.JSON, nullable=True)        # ["Maize", "Coffee"]
+    description       = db.Column(db.Text, nullable=True)
+    # Opérateur d'entrepôt : l'entrepôt (Store) qu'il exploite.
+    store_id = db.Column(db.Integer, db.ForeignKey('store.id'), nullable=True)
+
+    # ── Représentant ─────────────────────────────────────────────────────────
+    contact_name  = db.Column(db.String(150), nullable=True)
+    contact_role  = db.Column(db.String(100), nullable=True)
+    contact_phone = db.Column(db.String(20), nullable=True)
+    contact_email = db.Column(db.String(255), nullable=True)
+
+    # ── Annuaire public ──────────────────────────────────────────────────────
+    show_in_directory = db.Column(db.Boolean, nullable=False, default=True, server_default='1')
+
+    # ── Décisions ────────────────────────────────────────────────────────────
+    submitted_at = db.Column(db.DateTime, nullable=True)
+    verified_at  = db.Column(db.DateTime, nullable=True)
+    verified_by  = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    approved_at  = db.Column(db.DateTime, nullable=True)
+    approved_by  = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    valid_until  = db.Column(db.DateTime, nullable=True)        # NULL = sans échéance
+    admin_note   = db.Column(db.String(500), nullable=True)     # motif de refus / suspension
+    # D'où vient le dossier : 'application' ou 'auction_import'.
+    source       = db.Column(db.String(30), nullable=False, default='application')
+
+    date_created = db.Column(db.DateTime, default=datetime.utcnow)
+    date_updated = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    user      = db.relationship('User', foreign_keys=[user_id])
+    store     = db.relationship('Store', foreign_keys=[store_id])
+    documents = db.relationship('MembershipDocument', backref='membership', lazy=True,
+                                cascade='all, delete-orphan',
+                                order_by='MembershipDocument.uploaded_at')
+
+    # ── Règles métier ────────────────────────────────────────────────────────
+
+    @property
+    def is_expired(self):
+        return self.valid_until is not None and self.valid_until < datetime.utcnow()
+
+    @property
+    def effective_status(self):
+        """Le statut tel qu'on doit l'afficher : 'expired' n'est pas stocké."""
+        if self.status == 'approved' and self.is_expired:
+            return 'expired'
+        return self.status
+
+    def is_active(self):
+        """Membre en règle : approuvé, non expiré, sans sanction active."""
+        return (self.status == 'approved' and not self.is_expired
+                and not BidderSanction.is_blocked(self.user_id))
+
+    @property
+    def is_verified(self):
+        return self.verification_status == 'verified'
+
+    def required_docs(self):
+        return membership_required_docs(self.category, self.entity_type)
+
+    def missing_docs(self):
+        have = {d.doc_type for d in self.documents if d.status != 'rejected'}
+        return [d for d in self.required_docs() if d not in have]
+
+    def missing_fields(self):
+        fields = {
+            'contact_name': 'Representative name',
+            'contact_phone': 'Representative phone',
+            'contact_email': 'Representative email',
+            'country_of_incorporation': 'Country',
+        }
+        if self.entity_type == 'company':
+            fields.update({
+                'company_name': 'Company name',
+                'legal_name': 'Registered legal name',
+                'registration_number': 'Registration number',
+            })
+        return [label for f, label in fields.items() if not str(getattr(self, f) or '').strip()]
+
+    def profile_completeness(self):
+        """0 à 100 : champs utiles renseignés + documents requis fournis."""
+        fields = [self.company_name, self.legal_name, self.registration_number,
+                  self.country_of_incorporation, self.business_address,
+                  self.contact_name, self.contact_phone, self.contact_email,
+                  self.years_in_business, self.commodities]
+        if self.entity_type == 'individual':
+            fields = [self.country_of_incorporation, self.business_address, self.contact_name,
+                      self.contact_phone, self.contact_email, self.commodities]
+        required = self.required_docs()
+        provided = len(required) - len(self.missing_docs())
+        total = len(fields) + len(required)
+        done = sum(1 for f in fields if f) + provided
+        return round(done / total * 100) if total else 100
+
+    def display_name(self):
+        return self.company_name or self.legal_name or self.contact_name or (self.user.username if self.user else '')
+
+    def public_dict(self):
+        """Ce que montre l'annuaire public : jamais de contact ni de document."""
+        conf = MEMBERSHIP_CATEGORIES.get(self.category, {})
+        return {
+            'member_number': self.member_number,
+            'name': self.display_name(),
+            'category': self.category,
+            'category_label': conf.get('label', self.category),
+            'country': self.country_of_incorporation,
+            'commodities': self.commodities or [],
+            'website': self.website,
+            'is_verified': self.is_verified,
+            'member_since': self.approved_at.isoformat() if self.approved_at else None,
+            'warehouse': ({'name': self.store.name, 'code': self.store.code, 'district': self.store.district,
+                           'location': self.store.location, 'country': self.store.country,
+                           'capacity_tonnes': _f(self.store.capacity_tonnes),
+                           'is_certified': bool(self.store.is_certified),
+                           'commodities': [c.name for c in (self.store.accepted_crops or [])]}
+                          if self.store else None),
+        }
+
+    def to_dict(self, for_admin=False):
+        conf = MEMBERSHIP_CATEGORIES.get(self.category, {})
+        data = {
+            'id': self.id,
+            'category': self.category,
+            'category_label': conf.get('label', self.category),
+            'entity_type': self.entity_type,
+            'status': self.effective_status,
+            'verification_status': self.verification_status,
+            'is_verified': self.is_verified,
+            'is_active': self.is_active(),
+            'member_number': self.member_number,
+            'company_name': self.company_name,
+            'legal_name': self.legal_name,
+            'registration_number': self.registration_number,
+            'tax_id': self.tax_id,
+            'country_of_incorporation': self.country_of_incorporation,
+            'business_address': self.business_address,
+            'website': self.website,
+            'years_in_business': self.years_in_business,
+            'annual_volume_kg': _f(self.annual_volume_kg),
+            'commodities': self.commodities or [],
+            'description': self.description,
+            'store_id': self.store_id,
+            'contact_name': self.contact_name,
+            'contact_role': self.contact_role,
+            'contact_phone': self.contact_phone,
+            'contact_email': self.contact_email,
+            'show_in_directory': self.show_in_directory,
+            'profile_completeness': self.profile_completeness(),
+            'required_docs': self.required_docs(),
+            'missing_docs': self.missing_docs(),
+            'missing_fields': self.missing_fields(),
+            'documents': [d.to_dict() for d in self.documents],
+            'submitted_at': self.submitted_at.isoformat() if self.submitted_at else None,
+            'approved_at': self.approved_at.isoformat() if self.approved_at else None,
+            'valid_until': self.valid_until.isoformat() if self.valid_until else None,
+            'admin_note': self.admin_note,
+        }
+        if for_admin:
+            sanctions = BidderSanction.query.filter_by(user_id=self.user_id).order_by(
+                BidderSanction.date_created.desc()).all()
+            data.update({
+                'user_id': self.user_id,
+                'username': self.user.username if self.user else None,
+                'user_email': self.user.email if self.user else None,
+                'source': self.source,
+                'verified_at': self.verified_at.isoformat() if self.verified_at else None,
+                'store': ({'id': self.store.id, 'name': self.store.name, 'code': self.store.code,
+                           'is_certified': bool(self.store.is_certified)}
+                          if self.store else None),
+                'sanctions': [s.to_dict() for s in sanctions],
+                'is_blocked': BidderSanction.is_blocked(self.user_id),
+                'date_created': self.date_created.isoformat() if self.date_created else None,
+                'date_updated': self.date_updated.isoformat() if self.date_updated else None,
+            })
+        return data
+
+
+class MembershipDocument(db.Model):
+    """Pièce justificative d'une adhésion.
+
+    Le fichier est stocké sous le préfixe PRIVÉ 'kyc/' : la route publique
+    /api/ecommerce/media le refuse, seul un admin peut le télécharger.
+    """
+    __tablename__ = 'membershipdocument'
+    __table_args__ = {'mysql_engine': 'InnoDB'}
+
+    id            = db.Column(db.Integer, primary_key=True)
+    membership_id = db.Column(db.Integer, db.ForeignKey('membership.id'), nullable=False, index=True)
+    doc_type      = db.Column(db.String(40), nullable=False)
+    storage_key   = db.Column(db.String(500), nullable=False)
+    original_name = db.Column(db.String(255), nullable=True)
+    content_type  = db.Column(db.String(100), nullable=True)
+    size_bytes    = db.Column(db.Integer, nullable=True)
+    status        = db.Column(db.String(20), nullable=False, default='pending')
+    review_note   = db.Column(db.String(500), nullable=True)
+    reviewed_by   = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    reviewed_at   = db.Column(db.DateTime, nullable=True)
+    uploaded_at   = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'doc_type': self.doc_type,
+            'doc_label': MEMBERSHIP_DOC_TYPES.get(self.doc_type, self.doc_type),
+            'original_name': self.original_name,
+            'content_type': self.content_type,
+            'size_bytes': self.size_bytes,
+            'status': self.status,
+            'review_note': self.review_note,
+            'reviewed_at': self.reviewed_at.isoformat() if self.reviewed_at else None,
+            'uploaded_at': self.uploaded_at.isoformat() if self.uploaded_at else None,
+        }
+
+
+
+# ══════════════════════════════════════════════════════════════════════════════
+#  CONTRATS OTC (de gré à gré) — 2tume
+# ══════════════════════════════════════════════════════════════════════════════
+#
+#  V1 : au comptant, sur de la marchandise DÉJÀ en entrepôt (un reçu), entre
+#  membres actifs et vérifiés.
+#
+#    OtcRequest      demande d'achat publiée par un acheteur (« 50 t de soja grade 1 »)
+#    OtcOffer        une négociation sur UN reçu : offre, contre-offres, acceptation
+#    OtcOfferEvent   chaque coup de la négociation (historique)
+#    OtcContract     né de l'acceptation : réserve la quantité sur le reçu,
+#                    attend le paiement, puis transfère la propriété
+#
+#  Transfert de propriété : un reçu ENFANT est émis au nom de l'acheteur
+#  (même entrepôt, même qualité, fermes au prorata) et le reçu d'origine est
+#  diminué de `transferred_weight_kg`. Ce n'est pas une sortie physique :
+#  aucun WarehouseMovement n'est écrit, le stock de l'entrepôt ne bouge pas.
+# ══════════════════════════════════════════════════════════════════════════════
+
+OTC_REQUEST_STATUSES  = ('open', 'closed', 'cancelled')
+OTC_OFFER_STATUSES    = ('pending', 'accepted', 'rejected', 'withdrawn')
+OTC_CONTRACT_STATUSES = ('awaiting_payment', 'settled', 'cancelled', 'defaulted')
+# Contrats qui immobilisent encore de la marchandise sur leur reçu.
+OTC_RESERVING_STATUSES = ('awaiting_payment',)
+
+
+def otc_reserved_kg(receipt_id, exclude_contract_id=None):
+    """Quantité déjà engagée sur un reçu par des contrats non réglés."""
+    q = db.session.query(db.func.coalesce(db.func.sum(OtcContract.quantity_kg), 0)).filter(
+        OtcContract.receipt_id == receipt_id,
+        OtcContract.status.in_(OTC_RESERVING_STATUSES),
+    )
+    if exclude_contract_id:
+        q = q.filter(OtcContract.id != exclude_contract_id)
+    return Decimal(str(q.scalar() or 0))
+
+
+def otc_available_kg(receipt):
+    """Ce qui peut encore être négocié sur ce reçu."""
+    if receipt.status not in OPEN_RECEIPT_STATUSES or receipt.status == 'pledged':
+        return ZERO
+    return max(ZERO, receipt.remaining_weight_kg - otc_reserved_kg(receipt.id))
+
+
+def _member_name(user_id):
+    m = Membership.query.filter_by(user_id=user_id).first()
+    if m:
+        return m.display_name()
+    u = User.query.get(user_id)
+    return u.username if u else None
+
+
+class OtcRequest(db.Model):
+    """Demande d'achat publiée par un membre acheteur."""
+    __tablename__ = 'otcrequest'
+    __table_args__ = {'mysql_engine': 'InnoDB'}
+
+    id            = db.Column(db.Integer, primary_key=True)
+    number        = db.Column(db.String(20), unique=True, nullable=True)      # RFQ-00001
+    buyer_user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    crop_id       = db.Column(db.Integer, db.ForeignKey('crop.id'), nullable=False, index=True)
+    variety_id    = db.Column(db.Integer, db.ForeignKey('cropvariety.id'), nullable=True)
+    grade_id      = db.Column(db.Integer, db.ForeignKey('grade.id'), nullable=True)
+    quantity_kg   = db.Column(db.Numeric(14, 3), nullable=False)
+    price_per_kg  = db.Column(db.Numeric(12, 2), nullable=True)               # prix visé, facultatif
+    currency      = db.Column(db.String(10), nullable=False, default='UGX')
+    delivery_location = db.Column(db.String(255), nullable=True)
+    payment_days  = db.Column(db.Integer, nullable=False, default=3)          # délai de paiement
+    notes         = db.Column(db.Text, nullable=True)
+    status        = db.Column(db.String(20), nullable=False, default='open', index=True)
+    expires_at    = db.Column(db.DateTime, nullable=True)
+    date_created  = db.Column(db.DateTime, default=datetime.utcnow)
+    date_updated  = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    crop    = db.relationship('Crop')
+    variety = db.relationship('CropVariety')
+    grade   = db.relationship('Grade')
+
+    @property
+    def is_expired(self):
+        return self.expires_at is not None and self.expires_at < datetime.utcnow()
+
+    @property
+    def effective_status(self):
+        return 'expired' if self.status == 'open' and self.is_expired else self.status
+
+    def contracted_kg(self):
+        q = db.session.query(db.func.coalesce(db.func.sum(OtcContract.quantity_kg), 0)).filter(
+            OtcContract.request_id == self.id,
+            OtcContract.status.in_(('awaiting_payment', 'settled')))
+        return Decimal(str(q.scalar() or 0))
+
+    def to_dict(self, viewer_id=None):
+        return {
+            'id': self.id,
+            'number': self.number,
+            'is_mine': viewer_id == self.buyer_user_id,
+            'buyer_name': _member_name(self.buyer_user_id),
+            'crop_id': self.crop_id,
+            'commodity': self.crop.name if self.crop else None,
+            'variety_id': self.variety_id,
+            'variety': self.variety.name if self.variety else None,
+            'grade_id': self.grade_id,
+            'grade': self.grade.grade_value if self.grade else None,
+            'quantity_kg': _f(self.quantity_kg),
+            'contracted_kg': _f(self.contracted_kg()),
+            'price_per_kg': _f(self.price_per_kg),
+            'currency': self.currency,
+            'delivery_location': self.delivery_location,
+            'payment_days': self.payment_days,
+            'notes': self.notes,
+            'status': self.effective_status,
+            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
+            'date_created': self.date_created.isoformat() if self.date_created else None,
+        }
+
+
+class OtcOffer(db.Model):
+    """Une négociation sur un reçu, entre un acheteur et le détenteur du reçu.
+
+    `turn` dit qui doit répondre : 'buyer' ou 'seller'. Seule cette partie
+    peut accepter, refuser ou contre-proposer ; l'autre peut retirer sa
+    dernière proposition.
+    """
+    __tablename__ = 'otcoffer'
+    __table_args__ = {'mysql_engine': 'InnoDB'}
+
+    id             = db.Column(db.Integer, primary_key=True)
+    request_id     = db.Column(db.Integer, db.ForeignKey('otcrequest.id'), nullable=True, index=True)
+    receipt_id     = db.Column(db.Integer, db.ForeignKey('warehousereceipt.id'), nullable=False, index=True)
+    buyer_user_id  = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    seller_user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    quantity_kg    = db.Column(db.Numeric(14, 3), nullable=False)
+    price_per_kg   = db.Column(db.Numeric(12, 2), nullable=False)
+    currency       = db.Column(db.String(10), nullable=False, default='UGX')
+    payment_days   = db.Column(db.Integer, nullable=False, default=3)
+    status         = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    turn           = db.Column(db.String(10), nullable=False)                 # buyer | seller
+    date_created   = db.Column(db.DateTime, default=datetime.utcnow)
+    date_updated   = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    request = db.relationship('OtcRequest', backref=db.backref('offers', lazy=True))
+    receipt = db.relationship('WarehouseReceipt')
+    events  = db.relationship('OtcOfferEvent', backref='offer', lazy=True,
+                              cascade='all, delete-orphan', order_by='OtcOfferEvent.created_at')
+
+    def side_of(self, user_id):
+        if user_id == self.buyer_user_id:
+            return 'buyer'
+        if user_id == self.seller_user_id:
+            return 'seller'
+        return None
+
+    @property
+    def total_amount(self):
+        return (self.quantity_kg or ZERO) * (self.price_per_kg or ZERO)
+
+    def to_dict(self, viewer_id=None, for_admin=False):
+        r = self.receipt
+        contract = OtcContract.query.filter_by(offer_id=self.id).first()
+        data = {
+            'id': self.id,
+            'request_id': self.request_id,
+            'request_number': self.request.number if self.request else None,
+            'my_side': self.side_of(viewer_id),
+            'buyer_name': _member_name(self.buyer_user_id),
+            'seller_name': _member_name(self.seller_user_id),
+            'receipt': {
+                'id': r.id, 'serial': r.serial, 'commodity': r.crop.name if r.crop else None,
+                'variety': r.variety.name if r.variety else None, 'grade': r.grade.grade_value if r.grade else None,
+                'warehouse': r.store.name if r.store else None,
+                'warehouse_location': ', '.join(x for x in [r.store.district, r.store.country] if x) if r.store else None,
+                'available_kg': _f(otc_available_kg(r)),
+            } if r else None,
+            'quantity_kg': _f(self.quantity_kg),
+            'price_per_kg': _f(self.price_per_kg),
+            'total_amount': _f(self.total_amount),
+            'currency': self.currency,
+            'payment_days': self.payment_days,
+            'status': self.status,
+            'turn': self.turn,
+            'contract_id': contract.id if contract else None,
+            'contract_number': contract.number if contract else None,
+            'events': [e.to_dict() for e in self.events],
+            'date_created': self.date_created.isoformat() if self.date_created else None,
+            'date_updated': self.date_updated.isoformat() if self.date_updated else None,
+        }
+        if for_admin:
+            data.update({'buyer_user_id': self.buyer_user_id, 'seller_user_id': self.seller_user_id})
+        return data
+
+
+class OtcOfferEvent(db.Model):
+    __tablename__ = 'otcofferevent'
+    __table_args__ = {'mysql_engine': 'InnoDB'}
+
+    id            = db.Column(db.Integer, primary_key=True)
+    offer_id      = db.Column(db.Integer, db.ForeignKey('otcoffer.id'), nullable=False, index=True)
+    actor_user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    side          = db.Column(db.String(10), nullable=False)         # buyer | seller | admin
+    action        = db.Column(db.String(20), nullable=False)         # offer | counter | accept | reject | withdraw
+    quantity_kg   = db.Column(db.Numeric(14, 3), nullable=True)
+    price_per_kg  = db.Column(db.Numeric(12, 2), nullable=True)
+    note          = db.Column(db.String(500), nullable=True)
+    created_at    = db.Column(db.DateTime, default=datetime.utcnow)
+
+    def to_dict(self):
+        return {
+            'id': self.id, 'side': self.side, 'action': self.action,
+            'quantity_kg': _f(self.quantity_kg), 'price_per_kg': _f(self.price_per_kg),
+            'note': self.note, 'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
+class OtcContract(db.Model):
+    """Contrat né de l'acceptation d'une offre.
+
+    awaiting_payment -> settled    (paiement confirmé, reçu transféré)
+                     -> cancelled  (annulé par un admin, quantité libérée)
+                     -> defaulted  (non payé dans le délai : sanction)
+    """
+    __tablename__ = 'otccontract'
+    __table_args__ = {'mysql_engine': 'InnoDB'}
+
+    id             = db.Column(db.Integer, primary_key=True)
+    number         = db.Column(db.String(20), unique=True, nullable=True)     # OTC-00001
+    offer_id       = db.Column(db.Integer, db.ForeignKey('otcoffer.id'), nullable=False, unique=True)
+    request_id     = db.Column(db.Integer, db.ForeignKey('otcrequest.id'), nullable=True, index=True)
+    receipt_id     = db.Column(db.Integer, db.ForeignKey('warehousereceipt.id'), nullable=False, index=True)
+    buyer_user_id  = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+    seller_user_id = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=False, index=True)
+
+    # Conditions figées à la signature : le reçu ou le profil peuvent changer
+    # ensuite, le contrat garde ce qui a été convenu.
+    buyer_name      = db.Column(db.String(255), nullable=True)
+    seller_name     = db.Column(db.String(255), nullable=True)
+    receipt_serial  = db.Column(db.String(20), nullable=True)
+    commodity       = db.Column(db.String(120), nullable=True)
+    grade           = db.Column(db.String(60), nullable=True)
+    warehouse_name  = db.Column(db.String(255), nullable=True)
+    quantity_kg     = db.Column(db.Numeric(14, 3), nullable=False)
+    price_per_kg    = db.Column(db.Numeric(12, 2), nullable=False)
+    currency        = db.Column(db.String(10), nullable=False, default='UGX')
+    total_amount    = db.Column(db.Numeric(16, 2), nullable=False)
+    commission_rate   = db.Column(db.Numeric(6, 4), nullable=False, default=0)   # 0.0150 = 1.5 %
+    commission_amount = db.Column(db.Numeric(16, 2), nullable=False, default=0)
+
+    status          = db.Column(db.String(20), nullable=False, default='awaiting_payment', index=True)
+    accepted_at     = db.Column(db.DateTime, default=datetime.utcnow)
+    payment_due_at  = db.Column(db.DateTime, nullable=True)
+    paid_at         = db.Column(db.DateTime, nullable=True)
+    payment_reference = db.Column(db.String(120), nullable=True)
+    settled_at      = db.Column(db.DateTime, nullable=True)
+    settled_by      = db.Column(db.Integer, db.ForeignKey('user.id'), nullable=True)
+    new_receipt_id  = db.Column(db.Integer, db.ForeignKey('warehousereceipt.id'), nullable=True)
+    cancel_reason   = db.Column(db.String(500), nullable=True)
+    date_created    = db.Column(db.DateTime, default=datetime.utcnow)
+    date_updated    = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+
+    offer       = db.relationship('OtcOffer', foreign_keys=[offer_id])
+    receipt     = db.relationship('WarehouseReceipt', foreign_keys=[receipt_id])
+    new_receipt = db.relationship('WarehouseReceipt', foreign_keys=[new_receipt_id])
+
+    @property
+    def is_overdue(self):
+        return (self.status == 'awaiting_payment' and self.payment_due_at is not None
+                and self.payment_due_at < datetime.utcnow())
+
+    def side_of(self, user_id):
+        if user_id == self.buyer_user_id:
+            return 'buyer'
+        if user_id == self.seller_user_id:
+            return 'seller'
+        return None
+
+    def to_dict(self, viewer_id=None, for_admin=False):
+        data = {
+            'id': self.id,
+            'number': self.number,
+            'my_side': self.side_of(viewer_id),
+            'buyer_name': self.buyer_name,
+            'seller_name': self.seller_name,
+            'receipt_serial': self.receipt_serial,
+            'new_receipt_serial': self.new_receipt.serial if self.new_receipt else None,
+            'commodity': self.commodity,
+            'grade': self.grade,
+            'warehouse_name': self.warehouse_name,
+            'quantity_kg': _f(self.quantity_kg),
+            'price_per_kg': _f(self.price_per_kg),
+            'currency': self.currency,
+            'total_amount': _f(self.total_amount),
+            'commission_rate': _f(self.commission_rate),
+            'commission_amount': _f(self.commission_amount),
+            'net_to_seller': _f((self.total_amount or ZERO) - (self.commission_amount or ZERO)),
+            'status': self.status,
+            'is_overdue': self.is_overdue,
+            'accepted_at': self.accepted_at.isoformat() if self.accepted_at else None,
+            'payment_due_at': self.payment_due_at.isoformat() if self.payment_due_at else None,
+            'paid_at': self.paid_at.isoformat() if self.paid_at else None,
+            'settled_at': self.settled_at.isoformat() if self.settled_at else None,
+            'cancel_reason': self.cancel_reason,
+            'request_id': self.request_id,
+            'offer_id': self.offer_id,
+        }
+        if for_admin:
+            data.update({
+                'buyer_user_id': self.buyer_user_id, 'seller_user_id': self.seller_user_id,
+                'payment_reference': self.payment_reference,
+                'receipt_available_kg': _f(self.receipt.remaining_weight_kg) if self.receipt else None,
+            })
+        return data
+
 # ══════════════════════════════════════════════════════════════════════════════
 # À AJOUTER dans app/models.py (par exemple juste après la classe Tree, ligne ~276)
 # ══════════════════════════════════════════════════════════════════════════════
@@ -1976,6 +2635,10 @@ class WarehouseReceipt(db.Model):
     gross_weight_kg    = db.Column(db.Numeric(12, 3), nullable=False)
     net_weight_kg      = db.Column(db.Numeric(12, 3), nullable=False)
     released_weight_kg = db.Column(db.Numeric(12, 3), nullable=False, default=0)
+    # Sold to another holder under an OTC contract (title transfer, not a
+    # physical release: the goods stay in the warehouse, under a child receipt).
+    transferred_weight_kg = db.Column(db.Numeric(12, 3), nullable=False, default=0, server_default='0')
+    parent_receipt_id     = db.Column(db.Integer, db.ForeignKey('warehousereceipt.id'), nullable=True, index=True)
 
     price_per_kg  = db.Column(db.Numeric(12, 2), nullable=True)
     currency      = db.Column(db.String(10), default='UGX')
@@ -2000,13 +2663,46 @@ class WarehouseReceipt(db.Model):
 
     @property
     def remaining_weight_kg(self):
-        return (self.net_weight_kg or ZERO) - (self.released_weight_kg or ZERO)
+        return ((self.net_weight_kg or ZERO) - (self.released_weight_kg or ZERO)
+                - (self.transferred_weight_kg or ZERO))
 
     @property
     def total_value(self):
         if self.price_per_kg is None:
             return None
         return self.price_per_kg * (self.net_weight_kg or ZERO)
+
+    def quality_dict(self):
+        """Grade and quality measured at reception, each value next to the
+        acceptance limit of its parameter. Public: no weight, no depositor."""
+        rows = []
+        for m in sorted(self.measurements,
+                        key=lambda m: (m.parameter.position if m.parameter else 0, m.id)):
+            p = m.parameter
+            value = _f(m.value_number) if m.value_number is not None else m.value_text
+            lo = _f(p.min_value) if p else None
+            hi = _f(p.max_value) if p else None
+            within = None
+            if isinstance(value, (int, float)) and (lo is not None or hi is not None):
+                within = (lo is None or value >= lo) and (hi is None or value <= hi)
+            rows.append({
+                'name': p.name if p else None,
+                'unit': p.unit if p else None,
+                'value': value,
+                'min': lo,
+                'max': hi,
+                'within': within,
+            })
+        if not rows and not self.grade:
+            return None
+        return {
+            'serial': self.serial,
+            'commodity': self.crop.name if self.crop else None,
+            'grade': self.grade.grade_value if self.grade else None,
+            'grade_description': self.grade.description if self.grade else None,
+            'measured_at': self.received_at.isoformat() if self.received_at else None,
+            'measurements': rows,
+        }
 
     def to_dict(self, with_detail=False):
         data = {
@@ -2029,7 +2725,9 @@ class WarehouseReceipt(db.Model):
             'gross_weight_kg': _f(self.gross_weight_kg),
             'net_weight_kg': _f(self.net_weight_kg),
             'released_weight_kg': _f(self.released_weight_kg),
+            'transferred_weight_kg': _f(self.transferred_weight_kg),
             'remaining_weight_kg': _f(self.remaining_weight_kg),
+            'parent_receipt_id': self.parent_receipt_id,
             'price_per_kg': _f(self.price_per_kg),
             'total_value': _f(self.total_value),
             'currency': self.currency,

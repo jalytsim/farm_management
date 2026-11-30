@@ -5,6 +5,11 @@
 #    · Café Robusta et Arabica : UCDA (EAS 130), normes nationales ougandaises
 #    · Cacao                  : ISO 2451
 #    · Soja                   : EAS 762:2011
+#    · Maïs                   : EAS 2:2011
+#    · Sorgho                 : EAS 757:2011
+#    · Avocat Hass            : Codex CXS 197-1995 (Rev. 2013)
+#    · Caoutchouc             : ASTM D2227 / ISO 2000 (TSR 5, 10, 20), À CONFIRMER
+#    · Palmier à huile        : huile de palme brute (CPO), contrats MPOA / PORAM
 #
 #  Usage (local d'abord, puis production) :
 #      flask quality seed --dry-run     # montre ce qui serait créé, n'écrit rien
@@ -125,6 +130,118 @@ STANDARDS = {
                 ('Broken / split grains', 'lte', None, 5),
                 ('Pest damaged grains', 'lte', None, 1.5),
                 ('Total defects', 'lte', None, 5)]),
+        ],
+    },
+    'Maize': {
+        'source': 'EAS 2:2011 Maize grains: moisture 13 %, total aflatoxin 10 ppb (B1 5 ppb), fumonisin 2 ppm',
+        'parameters': [
+            ('Moisture',                     '%',   None, 13,   True),
+            ('Foreign matter',               '%',   None, 1.5,  True),
+            ('Inorganic matter',             '%',   None, 0.75, True),
+            ('Broken kernels',               '%',   None, 6,    True),
+            ('Pest damaged grains',          '%',   None, 5,    True),
+            ('Rotten and diseased grains',   '%',   None, 5,    True),
+            ('Discoloured grains',           '%',   None, 1.5,  True),
+            ('Immature / shrivelled grains', '%',   None, 3,    True),
+            ('Filth',                        '%',   None, 0.1,  True),
+            ('Total defective grains',       '%',   None, 7,    True),
+            ('Total aflatoxin',              'ppb', None, 10,   False),
+            ('Aflatoxin B1',                 'ppb', None, 5,    False),
+            ('Fumonisin',                    'ppm', None, 2,    False),
+        ],
+        'grades': [
+            ('Grade 1', 'EAS 2:2011 Table 1', [
+                ('Foreign matter', 'lte', None, 0.5), ('Inorganic matter', 'lte', None, 0.25),
+                ('Broken kernels', 'lte', None, 2), ('Pest damaged grains', 'lte', None, 1),
+                ('Rotten and diseased grains', 'lte', None, 2), ('Discoloured grains', 'lte', None, 0.5),
+                ('Immature / shrivelled grains', 'lte', None, 1), ('Total defective grains', 'lte', None, 4)]),
+            ('Grade 2', 'EAS 2:2011 Table 1', [
+                ('Foreign matter', 'lte', None, 1), ('Inorganic matter', 'lte', None, 0.5),
+                ('Broken kernels', 'lte', None, 4), ('Pest damaged grains', 'lte', None, 3),
+                ('Rotten and diseased grains', 'lte', None, 4), ('Discoloured grains', 'lte', None, 1),
+                ('Immature / shrivelled grains', 'lte', None, 2), ('Total defective grains', 'lte', None, 5)]),
+            ('Grade 3', 'EAS 2:2011 Table 1', [
+                ('Foreign matter', 'lte', None, 1.5), ('Inorganic matter', 'lte', None, 0.75),
+                ('Broken kernels', 'lte', None, 6), ('Pest damaged grains', 'lte', None, 5),
+                ('Rotten and diseased grains', 'lte', None, 5), ('Discoloured grains', 'lte', None, 1.5),
+                ('Immature / shrivelled grains', 'lte', None, 3), ('Total defective grains', 'lte', None, 7)]),
+        ],
+    },
+    'Sorghum': {
+        'source': 'EAS 757:2011 Sorghum grains: moisture 13 %, tannin 0.5 %, total aflatoxin 10 ppb',
+        'parameters': [
+            ('Moisture',                        '%',     None, 13,   True),
+            ('Test weight',                     'kg/hl', 62,   None, True),
+            ('Foreign material',                '%',     None, 4,    True),
+            ('Split / broken grains',           '%',     None, 10,   True),
+            ('Total defective grains',          '%',     None, 10,   True),
+            ('Tannin (whole grain, dry basis)', '%',     None, 0.5,  False),
+            ('Total aflatoxin',                 'ppb',   None, 10,   False),
+        ],
+        'grades': [
+            ('Grade 1', 'EAS 757:2011 Table 1', [
+                ('Test weight', 'gte', 71, None), ('Foreign material', 'lte', None, 2),
+                ('Split / broken grains', 'lte', None, 7), ('Total defective grains', 'lte', None, 5)]),
+            ('Grade 2', 'EAS 757:2011 Table 1', [
+                ('Test weight', 'gte', 62, None), ('Foreign material', 'lte', None, 3),
+                ('Split / broken grains', 'lte', None, 10), ('Total defective grains', 'lte', None, 8)]),
+            ('Grade 3', 'EAS 757:2011 Table 1', [
+                ('Test weight', 'gte', 62, None), ('Foreign material', 'lte', None, 4),
+                ('Split / broken grains', 'lte', None, 10), ('Total defective grains', 'lte', None, 10)]),
+        ],
+    },
+    'Hass Avocado': {
+        'source': 'Codex CXS 197-1995 (Rev. 2013) Avocado: dry matter 21 % for Hass, Hass from 80 g',
+        'parameters': [
+            ('Dry matter',                  '%',   21,   None, True),
+            ('Fruit weight',                'g',   80,   None, True),
+            ('Skin defects (total area)',   'cm2', None, 6,    True),
+            ('Fruit not meeting the class', '%',   None, 10,   True),
+            ('Decayed fruit',               '%',   None, 2,    True),
+        ],
+        'grades': [
+            ('Extra', 'Codex 197: superior quality, very slight superficial defects only; tolerance 5 %', [
+                ('Fruit not meeting the class', 'lte', None, 5), ('Decayed fruit', 'lte', None, 1)]),
+            ('Class I', 'Codex 197: skin defects 4 cm2 max; tolerance 10 %, decay 1 %', [
+                ('Skin defects (total area)', 'lte', None, 4),
+                ('Fruit not meeting the class', 'lte', None, 10), ('Decayed fruit', 'lte', None, 1)]),
+            ('Class II', 'Codex 197: skin defects 6 cm2 max; tolerance 10 %, decay 2 %', [
+                ('Skin defects (total area)', 'lte', None, 6),
+                ('Fruit not meeting the class', 'lte', None, 10), ('Decayed fruit', 'lte', None, 2)]),
+        ],
+    },
+    # TO CONFIRM against the purchased standard before production use: these
+    # limits come from secondary copies of ASTM D2227, not the official text.
+    'Rubber': {
+        'source': 'Technically specified rubber, ASTM D2227 / ISO 2000 grading: TSR 5, 10, 20',
+        'parameters': [
+            ('Dirt',                             '%', None, 0.20, True),
+            ('Ash',                              '%', None, 1.00, True),
+            ('Volatile matter',                  '%', None, 0.80, True),
+            ('Nitrogen',                         '%', None, 0.60, True),
+            ('Initial plasticity (Po)',          None, None, None, False),
+            ('Plasticity retention index (PRI)', None, None, None, False),
+        ],
+        'grades': [
+            ('TSR 5',  'Dirt 0.05 %, ash 0.60 %', [('Dirt', 'lte', None, 0.05), ('Ash', 'lte', None, 0.60)]),
+            ('TSR 10', 'Dirt 0.10 %, ash 0.75 %', [('Dirt', 'lte', None, 0.10), ('Ash', 'lte', None, 0.75)]),
+            ('TSR 20', 'Dirt 0.20 %, ash 1.00 %', [('Dirt', 'lte', None, 0.20), ('Ash', 'lte', None, 1.00)]),
+        ],
+    },
+    # Graded as crude palm oil (CPO), the stored and traded form. Fresh fruit
+    # bunches are graded by ripeness at the mill gate, not kept in a warehouse.
+    'Oil Palm': {
+        'source': 'Crude palm oil, standard MPOA / PORAM contract terms: FFA 5 %, moisture and impurities 0.25 %',
+        'parameters': [
+            ('Free fatty acids (FFA)',        '%', None, 5,    True),
+            ('Moisture and impurities (M&I)', '%', None, 0.25, True),
+            ('DOBI (bleachability index)',    None, None, None, False),
+            ('Iodine value',                  'g I2/100 g', None, None, False),
+        ],
+        'grades': [
+            ('Standard CPO', 'FFA 5 % max, M&I 0.25 % max', [
+                ('Free fatty acids (FFA)', 'lte', None, 5),
+                ('Moisture and impurities (M&I)', 'lte', None, 0.25)]),
         ],
     },
 }

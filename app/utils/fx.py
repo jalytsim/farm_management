@@ -118,3 +118,37 @@ def convert(amount, from_currency, to_currency):
     if rate is None or amount is None:
         return None, None
     return round_up_amount(Decimal(str(amount)) * rate, to_currency), rate
+
+
+# ── Tous les taux d'une devise (affichage des prix en devise locale) ──
+
+_table_cache = {}   # {devise: (date, {devise: Decimal})}
+
+
+def rates_for(base_currency):
+    """Table {devise: taux} pour 1 `base_currency`, au taux du jour (une seule
+    requête, gardée pour la journée). Alimente aussi les caches de fx_rate() et
+    ugx_rate() : le prix affiché en boutique et le montant prélevé au paiement
+    utilisent ainsi le même taux le même jour. None si l'API ne répond pas et
+    qu'aucune table n'est connue."""
+    base = (base_currency or '').upper()
+    today = date.today()
+    cached = _table_cache.get(base)
+    if cached and cached[0] == today:
+        return cached[1]
+    try:
+        data = requests.get(RATES_URL.format(base=base), timeout=10).json()
+        if data.get('result') == 'success' and data.get('rates'):
+            table = {code: Decimal(str(value)) for code, value in data['rates'].items()}
+            _table_cache[base] = (today, table)
+            for code, rate in table.items():
+                if code != base:
+                    _pair_cache[(base, code)] = (today, rate)
+            if base != MOBILE_MONEY_CURRENCY and MOBILE_MONEY_CURRENCY in table:
+                _cache[base] = (today, table[MOBILE_MONEY_CURRENCY])
+            logger.info("[FX] Rate table for %s loaded (%s currencies, %s)", base, len(table), today)
+            return table
+        logger.warning("[FX] No rate table for %s: %s", base, data.get('error-type'))
+    except (requests.RequestException, ValueError):
+        logger.exception("[FX] Rate API unreachable for %s", base)
+    return cached[1] if cached else None

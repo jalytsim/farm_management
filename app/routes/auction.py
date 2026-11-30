@@ -23,7 +23,7 @@ from flask_jwt_extended import jwt_required
 from app import db
 from app.models import (
     Auction, AuctionLot, Bid, AutoBid, AuctionRegistration, BidderSanction,
-    EcoProduct, EcoOrder, EcoOrderItem, ACCESS_MODES, BUYER_TYPES,
+    EcoProduct, EcoOrder, EcoOrderItem, ACCESS_MODES, BUYER_TYPES, Membership,
 )
 from app.utils.dpo_payment import DPOPayment
 from app.utils.decorators import admin_required, current_user_id
@@ -270,6 +270,19 @@ def register_bidder(id):
     uid = current_user_id()
     auction = Auction.query.get_or_404(id)
     data = request.get_json() or {}
+
+    # Exchange membership: an active, verified member does not redo the KYC.
+    # Their member profile fills whatever the form left empty.
+    member = Membership.query.filter_by(user_id=uid).first()
+    trusted_member = bool(member and member.is_active() and member.is_verified)
+    if trusted_member:
+        for field in ('company_name', 'legal_name', 'registration_number', 'tax_id',
+                      'country_of_incorporation', 'business_address', 'website',
+                      'contact_name', 'contact_role', 'contact_phone', 'contact_email'):
+            if not str(data.get(field) or '').strip() and getattr(member, field):
+                data[field] = getattr(member, field)
+        if not data.get('buyer_type'):
+            data['buyer_type'] = 'cooperative' if member.category == 'cooperative' else 'trader'
  
     if BidderSanction.is_blocked(uid):
         return jsonify({"msg": "Your account is not eligible to register for auctions"}), 403
@@ -343,7 +356,11 @@ def register_bidder(id):
     # Un profil déjà vérifié le reste : on ne refait pas le contrôle à chaque
     # vente. C'est ce qui évite de redemander un K-bis à un importateur qui
     # achète chez toi depuis trois ans.
-    if not (existing and existing.verification_status == 'verified'):
+    if trusted_member:
+        reg.verification_status = 'verified'
+        reg.verified_at = member.verified_at
+        reg.verified_by = member.verified_by
+    elif not (existing and existing.verification_status == 'verified'):
         reg.verification_status = 'pending' if reg.document_key else 'unverified'
  
     # ── Statut selon le mode d'accès ─────────────────────────────────────────
@@ -357,6 +374,10 @@ def register_bidder(id):
         reg.deposit_currency = auction.currency
         reg.deposit_status = 'none'
         reg.bid_limit = None      # accordé seulement une fois la caution encaissée
+    elif trusted_member:
+        # 'approval' sale: the member was already vetted by an admin.
+        reg.status = 'approved'
+        reg.approved_at = datetime.utcnow()
     else:
         reg.status = 'pending'
  

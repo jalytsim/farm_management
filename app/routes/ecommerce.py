@@ -236,6 +236,9 @@ def serve_media(key):
     safe = '/'.join(secure_filename(part) for part in key.split('/') if part)
     if not safe:
         return jsonify({"msg": "Invalid file name"}), 400
+    # Membership KYC documents are private: only /api/membership/admin/documents serves them.
+    if safe.split('/')[0] == 'kyc':
+        abort(404)
 
     directory, _, filename = safe.rpartition('/')
     return send_from_directory(
@@ -357,6 +360,20 @@ def _apply_common_fields(product, data):
     product.sku = data.get('sku') or None
     product.origin_country = data.get('origin_country')
     product.farm_id = data.get('farm_id') or None
+
+    # Warehouse receipt of the lot, entered by its serial (WR-00002).
+    if 'receipt_serial' in data:
+        serial = (data.get('receipt_serial') or '').strip().upper()
+        if not serial:
+            product.receipt_id = None
+        else:
+            from app.models import WarehouseReceipt
+            receipt = WarehouseReceipt.query.filter_by(serial=serial).first()
+            if not receipt:
+                raise ValueError(f"No warehouse receipt {serial}")
+            if receipt.status == 'cancelled':
+                raise ValueError(f"Warehouse receipt {serial} is cancelled")
+            product.receipt_id = receipt.id
     product.is_deforestation_free = bool(data.get('is_deforestation_free'))
     product.certification_labels = data.get('certification_labels') or []
     product.is_featured = bool(data.get('is_featured'))

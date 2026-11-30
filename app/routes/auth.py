@@ -43,17 +43,33 @@ def api_login():
         return jsonify({"msg": "Login Unsuccessful. Please check email and password"}), 401
 
 
+# Self-service sign-up only creates buyer accounts (exchange members, shop
+# customers). Other account types (farmer, weather, admin...) unlock back-office
+# screens and are created by an administrator from the Users screen.
+SELF_SIGNUP_USER_TYPES = ('buyer',)
+
+
 @bp.route('/api/signup', methods=['POST'])
 def api_signup():
-    username    = request.json.get('username')
-    email       = request.json.get('email')
-    password    = request.json.get('password')
-    phonenumber = request.json.get('phonenumber')
-    user_type   = request.json.get('user_type')
+    data        = request.get_json(silent=True) or {}
+    username    = (data.get('username') or '').strip()
+    email       = (data.get('email') or '').strip().lower()
+    password    = data.get('password') or ''
+    phonenumber = (data.get('phonenumber') or '').strip() or None
+    user_type   = data.get('user_type') if data.get('user_type') in SELF_SIGNUP_USER_TYPES else 'buyer'
+
+    if not username or not email or not password:
+        return jsonify({"msg": "Name, email and password are required"}), 400
+    if '@' not in email or '.' not in email.split('@')[-1]:
+        return jsonify({"msg": "Email address is not valid"}), 400
+    if len(password) < 8:
+        return jsonify({"msg": "Password must be at least 8 characters"}), 400
 
     user = User.query.filter_by(email=email).first()
     if user:
         return jsonify({"msg": "Email address already exists"}), 400
+    if User.query.filter_by(username=username).first():
+        return jsonify({"msg": "This name is already used. Please choose another one"}), 400
 
     new_user = User(
         username=username,

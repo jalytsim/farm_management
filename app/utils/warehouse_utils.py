@@ -72,7 +72,8 @@ def stock_lines(store_id=None):
     """What is held right now, by commodity, variety and grade."""
     query = (db.session.query(
         WarehouseReceipt.crop_id, WarehouseReceipt.variety_id, WarehouseReceipt.grade_id,
-        db.func.sum(WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg),
+        db.func.sum(WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg
+                    - WarehouseReceipt.transferred_weight_kg),
         db.func.count(WarehouseReceipt.id))
         .filter(WarehouseReceipt.status.in_(OPEN_RECEIPT_STATUSES)))
     if store_id:
@@ -99,7 +100,8 @@ def stock_lines(store_id=None):
 
 def held_weight(store_id=None):
     query = db.session.query(db.func.coalesce(db.func.sum(
-        WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg), 0)) \
+        WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg
+        - WarehouseReceipt.transferred_weight_kg), 0)) \
         .filter(WarehouseReceipt.status.in_(OPEN_RECEIPT_STATUSES))
     if store_id:
         query = query.filter(WarehouseReceipt.store_id == store_id)
