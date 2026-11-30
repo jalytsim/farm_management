@@ -23,13 +23,27 @@ def index():
     ]
     return jsonify(irrigation=irrigation_data)
 
+def _parse_date(value):
+    """« 2026-11-30 », « 2026-11-30T00:00:00 » ou « Mon, 30 Nov 2026 00:00:00 GMT » → date."""
+    if not value or not isinstance(value, str):
+        return value
+    from email.utils import parsedate_to_datetime
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).date()
+    except ValueError:
+        try:
+            return parsedate_to_datetime(value).date()
+        except (TypeError, ValueError):
+            return value
+
+
 # Create a new irrigation record
 @bp.route('/create', methods=['POST'])
 def create_irrigation():
     data = request.json
     crop_id = data.get('crop_id')
     farm_id = data.get('farm_id')
-    irrigation_date = data.get('irrigation_date')
+    irrigation_date = _parse_date(data.get('irrigation_date'))
     water_applied = data.get('water_applied')
     method = data.get('method')
 
@@ -55,7 +69,7 @@ def edit_irrigation(id):
 
     irrigation.crop_id = data.get('crop_id')
     irrigation.farm_id = data.get('farm_id')
-    irrigation.irrigation_date = data.get('irrigation_date')
+    irrigation.irrigation_date = _parse_date(data.get('irrigation_date'))
     irrigation.water_applied = data.get('water_applied')
     irrigation.method = data.get('method')
     irrigation.date_updated = datetime.utcnow()
