@@ -254,6 +254,31 @@ def geojson_errors(gj, hs_digits=''):
     return errors
 
 
+def producers_geojson_errors(gj, producers, hs_digits=''):
+    """
+    Erreurs de géolocalisation d'une DDS : le GeoJSON propre de chaque producteur
+    (lot de plusieurs fermiers), et le GeoJSON commun s'il reste un producteur
+    sans parcelles à lui.
+    """
+    producers = [p for p in (producers or []) if isinstance(p, dict)]
+    errors = []
+    for i, prod in enumerate(producers, start=1):
+        own = prod.get('geojson')
+        if isinstance(own, dict):
+            who = prod.get('name') or f"Producer {i}"
+            errors += [f"{who} — {e}" for e in geojson_errors(own, hs_digits)]
+    if not producers or any(not isinstance(p.get('geojson'), dict) for p in producers):
+        errors += geojson_errors(gj, hs_digits)
+    return errors
+
+
+def strip_producer_geojson(producers):
+    """Producteurs à stocker en base (producers_json, colonne TEXT) : sans leurs
+    polygones, qui dépassaient la taille de la colonne pour un lot de fermes."""
+    return [{k: v for k, v in p.items() if k != 'geojson'} if isinstance(p, dict) else p
+            for p in (producers or [])]
+
+
 class EUDRClient:
     def __init__(self, username, auth_key, client_id='eudr-repository', operator_access_identifier=None):
         self.username = username
@@ -389,12 +414,18 @@ class EUDRClient:
                 # ce qui envoyait une DDS sans géolocalisation (rejetée par TRACES).
                 if not country:
                     continue
+                # Un producteur peut porter ses propres parcelles (DDS d'un lot de
+                # plusieurs fermiers) : sinon il recevait le GeoJSON complet, et avec
+                # 10 fermiers chaque polygone partait 10 fois.
+                own = prod.get('geojson')
+                prod_b64 = (base64.b64encode(json.dumps(own).encode('utf-8')).decode('utf-8')
+                            if isinstance(own, dict) else geojson_b64)
                 producer_xml += f"""
                     <v3:producers>
                         {_el('v3:position', position)}
                         <v3:country>{country}</v3:country>
                         {_el('v3:name', prod.get('name'))}
-                        <v3:geometryGeojson>{geojson_b64}</v3:geometryGeojson>
+                        <v3:geometryGeojson>{prod_b64}</v3:geometryGeojson>
                     </v3:producers>"""
         if require_non_empty and not producer_xml:
             raise ValueError("At least one producer with a country (ISO alpha-2, e.g. 'UG') is required.")
@@ -497,7 +528,7 @@ class EUDRClient:
     @staticmethod
     def _validate_geojson(geojson_data, statement_data):
         hs_digits = ''.join(ch for ch in str(statement_data.get('hsHeading') or '') if ch.isdigit())
-        errors = geojson_errors(geojson_data, hs_digits)
+        errors = producers_geojson_errors(geojson_data, statement_data.get('producers'), hs_digits)
         if errors:
             raise ValueError("Invalid geolocation: " + " ".join(errors[:10]))
 

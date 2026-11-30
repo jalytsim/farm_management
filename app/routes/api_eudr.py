@@ -3,7 +3,7 @@ import base64
 import json
 from flask import Blueprint, request, jsonify
 from app.utils.eudr_utils import (
-    geojson_errors, EU_COUNTRIES, CATTLE_HS_PREFIXES, CATTLE_POINT_EXEMPT_CODES, TIMBER_HS_CHAPTERS, GEOJSON_GEOMETRY_TYPES,
+    geojson_errors, producers_geojson_errors, strip_producer_geojson, EU_COUNTRIES, CATTLE_HS_PREFIXES, CATTLE_POINT_EXEMPT_CODES, TIMBER_HS_CHAPTERS, GEOJSON_GEOMETRY_TYPES,
     OPERATOR_COUNTRY, OPERATOR_IS_EU, ALLOWED_ACTIVITY_TYPES, ALLOWED_OPERATOR_ROLES,
 )
 from app.utils.eudr_utils import EUDRClient, extract_amend_status, extract_dds_identifier, extract_internal_ref_statements, extract_statement_info, extract_verification_info, extract_soap_fault, extract_operator_identity  # Ton fichier contenant la classe EUDRClient
@@ -213,6 +213,86 @@ def submission_config():
     })
 
 
+# Lot de fermes pour une DDS (ex. un container de 20 t venant de 10 fermiers)
+MAX_DDS_FARMS = 2000
+
+
+def _farm_centroid(geolocation):
+    """Farm.geolocation = "lat, lon" → [lon, lat] (ordre GeoJSON), None si illisible."""
+    try:
+        lat, lon = (float(v) for v in str(geolocation).replace(';', ',').split(',')[:2])
+    except (TypeError, ValueError):
+        return None
+    return [lon, lat] if -90 <= lat <= 90 and -180 <= lon <= 180 else None
+
+
+@api_eudr_bp.route('/farms-geojson', methods=['POST'])
+@permission_required(DDS_PERMISSION)
+def farms_geojson():
+    """
+    Géolocalisation d'une DDS à partir de fermes enregistrées.
+    Body : {"farm_ids": ["CAWOFA0001", ...]} et/ou {"farmergroup_id": 12}.
+    Renvoie un producteur par ferme, chacun avec son propre GeoJSON : le polygone
+    de la ferme (Point en base, ≥ 3 sommets), sinon son centroïde en Point.
+    """
+    from app.models import Farm, Point
+    data = request.get_json(silent=True) or {}
+    user = load_current_user()
+    farm_ids = [str(f).strip() for f in (data.get('farm_ids') or []) if str(f).strip()]
+    group_id = data.get('farmergroup_id')
+    if not farm_ids and not group_id:
+        return jsonify({"error": "Give farm_ids or a farmergroup_id."}), 400
+
+    query = Farm.query
+    if not user.is_admin:
+        query = query.filter(Farm.created_by == user.id)
+    conds = []
+    if farm_ids:
+        conds.append(Farm.farm_id.in_(farm_ids))
+    if group_id:
+        conds.append(Farm.farmergroup_id == group_id)
+    farms = query.filter(db.or_(*conds)).order_by(Farm.name).limit(MAX_DDS_FARMS + 1).all()
+    if len(farms) > MAX_DDS_FARMS:
+        return jsonify({"error": f"More than {MAX_DDS_FARMS} farms: split the lot into several DDS."}), 400
+
+    rings = {}
+    ids = [f.farm_id for f in farms]
+    for i in range(0, len(ids), 1000):
+        pts = (Point.query.filter(Point.owner_type == 'farmer', Point.owner_id.in_(ids[i:i + 1000]))
+               .order_by(Point.owner_id, Point.id).all())
+        for p in pts:
+            rings.setdefault(p.owner_id, []).append([float(p.longitude), float(p.latitude)])
+
+    producers, skipped = [], []
+    for farm in farms:
+        ring = rings.get(farm.farm_id) or []
+        if len(ring) >= 3:
+            if ring[0] != ring[-1]:
+                ring.append(ring[0])
+            geometry, kind = {"type": "Polygon", "coordinates": [ring]}, 'polygon'
+        else:
+            centroid = _farm_centroid(farm.geolocation)
+            if not centroid:
+                skipped.append({"farm_id": farm.farm_id, "name": farm.name, "reason": "no polygon and no valid geolocation"})
+                continue
+            geometry, kind = {"type": "Point", "coordinates": centroid}, 'point'
+        producers.append({
+            "farm_id": farm.farm_id,
+            "name": farm.name,
+            "country": farm.country,
+            "kind": kind,
+            "geojson": {"type": "FeatureCollection", "features": [{
+                "type": "Feature", "geometry": geometry,
+                "properties": {"ProductionPlace": farm.farm_id, "ProducerName": farm.name},
+            }]},
+        })
+    missing = sorted(set(farm_ids) - {f.farm_id for f in farms})
+    skipped += [{"farm_id": f, "reason": "not found for this account"} for f in missing]
+    return jsonify({"producers": producers, "skipped": skipped,
+                    "polygons": sum(p['kind'] == 'polygon' for p in producers),
+                    "points": sum(p['kind'] == 'point' for p in producers)})
+
+
 @api_eudr_bp.route('/validate', methods=['POST'])
 @permission_required(DDS_PERMISSION)
 def validate_statement():
@@ -228,7 +308,7 @@ def validate_statement():
         errors.append(hs_error)
     try:
         hs_digits = ''.join(ch for ch in str(statement.get('hsHeading') or '') if ch.isdigit())
-        errors += geojson_errors(data.get("geojson"), hs_digits)
+        errors += producers_geojson_errors(data.get("geojson"), statement.get('producers'), hs_digits)
         producer_xml = eudr_client._build_producer_xml(statement.get('producers', []), '', require_non_empty=True)
         eudr_client._build_statement_xml(statement, producer_xml)
     except ValueError as e:
@@ -305,7 +385,7 @@ def submit_statement():
                 supplementary_unit=statement.get('goodsMeasure', {}).get('supplementaryUnit'),
                 supplementary_unit_qualifier=statement.get('goodsMeasure', {}).get('supplementaryUnitQualifier'),
 
-                producers_json=json.dumps(statement.get('producers', [])),
+                producers_json=json.dumps(strip_producer_geojson(statement.get('producers', []))),
                 last_response_code=response.status_code,
                 last_response_text=response.text[:3000],
 
@@ -417,7 +497,7 @@ def amend_statement():
                 record.supplementary_unit = statement.get('goodsMeasure', {}).get('supplementaryUnit', record.supplementary_unit)
                 record.supplementary_unit_qualifier = statement.get('goodsMeasure', {}).get('supplementaryUnitQualifier', record.supplementary_unit_qualifier)
 
-                record.producers_json = json.dumps(statement.get('producers', []))
+                record.producers_json = json.dumps(strip_producer_geojson(statement.get('producers', [])))
                 record.last_response_code = response.status_code
                 record.last_response_text = response.text[:3000]
                 record.modified_by = user_id
