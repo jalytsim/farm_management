@@ -1,3 +1,4 @@
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import Irrigation, db
@@ -6,6 +7,7 @@ bp = Blueprint('api_irrigation', __name__, url_prefix='/api/irrigation')
 
 # Get all irrigation records
 @bp.route('/', methods=['GET'])
+@jwt_required()
 def index():
     irrigation_list = Irrigation.query.all()
     irrigation_data = [
@@ -39,6 +41,7 @@ def _parse_date(value):
 
 # Create a new irrigation record
 @bp.route('/create', methods=['POST'])
+@jwt_required()
 def create_irrigation():
     data = request.json
     crop_id = data.get('crop_id')
@@ -63,6 +66,7 @@ def create_irrigation():
 
 # Edit an existing irrigation record
 @bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_irrigation(id):
     irrigation = Irrigation.query.get_or_404(id)
     data = request.json
@@ -79,6 +83,7 @@ def edit_irrigation(id):
 
 # Get a specific irrigation record by id
 @bp.route('/<int:id>', methods=['GET'])
+@jwt_required()
 def get_irrigation(id):
     irrigation = Irrigation.query.get_or_404(id)
     irrigation_data = {
@@ -95,6 +100,7 @@ def get_irrigation(id):
 
 # Delete an irrigation record
 @bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_irrigation(id):
     irrigation = Irrigation.query.get_or_404(id)
     db.session.delete(irrigation)
@@ -103,6 +109,7 @@ def delete_irrigation(id):
 
 
 @bp.route('/getbycrop/<int:crop_id>', methods=['GET'])
+@jwt_required()
 def get_by_crop_id(crop_id):
     irrigations = Irrigation.query.filter_by(crop_id=crop_id).all()
     if irrigations :

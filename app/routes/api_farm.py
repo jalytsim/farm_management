@@ -83,6 +83,14 @@ def index():
     else:
         query = Farm.query.filter_by(created_by=user_id)
 
+    # ── Filtres de la page Farms (colonne gauche) ──────────────────────────
+    farmergroup_id = request.args.get('farmergroup_id', type=int)
+    district_id = request.args.get('district_id', type=int)
+    if farmergroup_id:
+        query = query.filter(Farm.farmergroup_id == farmergroup_id)
+    if district_id:
+        query = query.filter(Farm.district_id == district_id)
+
     # ── Recherche serveur sur plusieurs colonnes ───────────────────────────
     if search:
         like = f'%{search}%'
@@ -300,7 +308,15 @@ def get_farm_by_id(farm_id):
 
 
 @bp.route('/<farm_id>/allprop', methods=['GET'])
+@jwt_required()
 def get_farm_props(farm_id):
+    from app.utils.report_access import check_owner_access
+    farm = Farm.query.filter_by(farm_id=farm_id).first()
+    if not farm:
+        return jsonify({'status': 'error', 'message': 'Farm not found'}), 404
+    denied = check_owner_access(farm, 'farm')
+    if denied:
+        return denied
     data = farm_utils.get_all_farm_properties(farm_id)
 
     if data:
