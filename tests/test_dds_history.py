@@ -29,3 +29,23 @@ def test_validate_reports_errors_without_sending(client, admin_headers, monkeypa
     body = r.get_json()
     assert r.status_code == 200 and body['valid'] is False and body['errors']
     assert sent == []  # rien n'est parti vers TRACES
+
+
+import pytest
+
+
+@pytest.mark.parametrize('call', [
+    lambda c, h: c.get('/api/eudr/info/by-dds-id/test', headers=h),
+    lambda c, h: c.delete('/api/eudr/retract/test', headers=h),
+    lambda c, h: c.post('/api/eudr/amend', json={'ddsIdentifier': 'test', 'statement': {}}, headers=h),
+    lambda c, h: c.get('/api/eudr/identity-check?dds_id=test', headers=h),
+])
+def test_a_non_uuid_dds_id_never_reaches_traces(client, admin_headers, monkeypatch, call):
+    # Avant : TRACES répondait « SAXParseException … 'test' is not facet-valid … UuidType »
+    from app.utils import eudr_utils
+    sent = []
+    monkeypatch.setattr(eudr_utils.requests, 'post', lambda *a, **k: sent.append(a))
+    r = call(client, admin_headers)
+    assert r.status_code == 400
+    assert r.get_json()['error'] == 'This is not a DDS identifier.'
+    assert sent == []
