@@ -4,6 +4,20 @@ from app import db
 from app.models import FarmData
 
 
+def _to_date(value):
+    """« 2026-04-10 », ISO ou date HTTP (« Fri, 10 Apr 2026 00:00:00 GMT ») → date ; vide → None."""
+    if not value or not isinstance(value, str):
+        return value or None
+    from email.utils import parsedate_to_datetime
+    try:
+        return datetime.fromisoformat(value.replace('Z', '+00:00')).date()
+    except ValueError:
+        try:
+            return parsedate_to_datetime(value).date()
+        except (TypeError, ValueError):
+            return None
+
+
 def create_farmdata(data, user=None):
     user_id = user.id if user else current_user.id
 
@@ -32,11 +46,11 @@ def create_farmdata(data, user=None):
         crop_id=to_int(data['crop_id']),
         land_type=data.get('land_type') or 'unspecified',
         tilled_land_size=to_float(data.get('tilled_land_size')),
-        planting_date=data.get('planting_date') or None,
+        planting_date=_to_date(data.get('planting_date')),
         season=to_int(data.get('season'), 1),
         quality=data.get('quality') or 'standard',
         quantity=to_int(data.get('quantity')),
-        harvest_date=data.get('harvest_date') or None,
+        harvest_date=_to_date(data.get('harvest_date')),
         expected_yield=to_float(data.get('expected_yield')),
         actual_yield=to_float(data.get('actual_yield')),
         timestamp=datetime.utcnow(),
@@ -108,6 +122,8 @@ def update_farmdata(farmdata, data, user=None):
     data['expected_yield'] = to_float(data.get('expected_yield'))
     data['actual_yield'] = to_float(data.get('actual_yield'))
     data['number_of_tree'] = to_int(data.get('number_of_tree'), 0)
+    data['planting_date'] = _to_date(data.get('planting_date'))
+    data['harvest_date'] = _to_date(data.get('harvest_date'))
 
     # Ne pas écraser les champs sensibles ou générés automatiquement
     protected_fields = ['id', 'timestamp', 'date_created', 'created_by']

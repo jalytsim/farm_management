@@ -84,6 +84,11 @@ def get_category(id):
 @jwt_required()
 def delete_category(id):
     category = ProduceCategory.query.get_or_404(id)
+    # Une catégorie encore utilisée ne peut pas être supprimée (category_id est obligatoire
+    # sur Crop : SQLAlchemy tentait de le mettre à NULL → erreur 500).
+    used = len(category.crops)
+    if used:
+        return jsonify({"msg": f"This category is used by {used} crop{'s' if used > 1 else ''}: move them to another category first."}), 409
     db.session.delete(category)
     db.session.commit()
     return jsonify({"msg": "Produce category deleted successfully!"})

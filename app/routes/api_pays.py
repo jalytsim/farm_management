@@ -1,3 +1,4 @@
+from app.utils.decorators import admin_required
 from flask import Blueprint, jsonify, request
 from app.models import Pays, db
 
@@ -22,6 +23,7 @@ def index():
 
 # Create a new pays record
 @bp.route('/create', methods=['POST'])
+@admin_required
 def create_pays():
     data = request.json
     code = data.get('code')
@@ -44,6 +46,7 @@ def create_pays():
 
 # Edit an existing pays record
 @bp.route('/<int:id>/edit', methods=['PUT'])
+@admin_required
 def edit_pays(id):
     pays = Pays.query.get_or_404(id)
     data = request.json
@@ -73,6 +76,7 @@ def get_pays(id):
 
 # Delete a pays record
 @bp.route('/<int:id>/delete', methods=['DELETE'])
+@admin_required
 def delete_pays(id):
     pays = Pays.query.get_or_404(id)
     db.session.delete(pays)

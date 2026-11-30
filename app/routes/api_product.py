@@ -1,3 +1,4 @@
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import Product, db
@@ -23,6 +24,7 @@ def get_products():
 
 # Créer un produit
 @api_product_bp.route('/create', methods=['POST'])
+@jwt_required()
 def create_product():
     data = request.json
     new_product = Product(
@@ -38,6 +40,7 @@ def create_product():
 
 # Modifier un produit
 @api_product_bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_product(id):
     product = Product.query.get_or_404(id)
     data = request.json
@@ -66,6 +69,7 @@ def get_product(id):
 
 # Supprimer un produit
 @api_product_bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_product(id):
     product = Product.query.get_or_404(id)
     db.session.delete(product)

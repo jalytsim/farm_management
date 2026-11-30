@@ -1,5 +1,6 @@
 # app/routes/api_forestreport.py
 
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import db, ForestReport, Forest
@@ -10,6 +11,7 @@ api_forestreport_bp = Blueprint('api_forestreport', __name__, url_prefix='/api/f
 
 # 🟢 Récupérer tous les rapports
 @api_forestreport_bp.route('/', methods=['GET'])
+@jwt_required()
 def index():
     reports = ForestReport.query.all()
     reports_list = []
@@ -35,6 +37,7 @@ def index():
 
 # 🟢 Créer un nouveau rapport
 @api_forestreport_bp.route('/create', methods=['POST'])
+@jwt_required()
 def create_forestreport():
     data = request.json
     
@@ -113,6 +116,7 @@ def create_forestreport():
 
 # 🟡 Récupérer un rapport par ID
 @api_forestreport_bp.route('/<int:id>', methods=['GET'])
+@jwt_required()
 def get_forestreport(id):
     report = ForestReport.query.get_or_404(id)
     return jsonify({
@@ -135,6 +139,7 @@ def get_forestreport(id):
 
 # 🟠 Modifier un rapport
 @api_forestreport_bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_forestreport(id):
     report = ForestReport.query.get_or_404(id)
     data = request.json
@@ -164,6 +169,7 @@ def edit_forestreport(id):
 
 # 🔴 Supprimer un rapport
 @api_forestreport_bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_forestreport(id):
     report = ForestReport.query.get_or_404(id)
     db.session.delete(report)
@@ -173,6 +179,7 @@ def delete_forestreport(id):
 
 # 🔍 Récupérer un rapport par forêt
 @api_forestreport_bp.route('/byforest/<int:forest_id>', methods=['GET'])
+@jwt_required()
 def get_forestreport_by_forest(forest_id):
     report = ForestReport.query.filter_by(forest_id=forest_id).first()
     if report:
@@ -204,6 +211,7 @@ def get_forestreport_by_forest(forest_id):
 
 # 📊 Compter tous les rapports
 @api_forestreport_bp.route('/count/total', methods=['GET'])
+@jwt_required()
 def count_all_reports():
     total = ForestReport.query.count()
     return jsonify({
@@ -214,6 +222,7 @@ def count_all_reports():
 
 # 📈 Statistiques des rapports de conformité
 @api_forestreport_bp.route('/stats/compliance', methods=['GET'])
+@jwt_required()
 def compliance_stats():
     """Statistiques de conformité EUDR pour tous les rapports forestiers"""
     reports = ForestReport.query.all()
