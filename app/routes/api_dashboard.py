@@ -77,6 +77,22 @@ def count_all():
     return jsonify(counts)
 
 
+@dashboard_api_bp.route('/overview', methods=['GET'])
+@jwt_required()
+def overview():
+    """
+    GET /api/dashboard/overview — tout le système en un appel (page Dashboard) :
+    fermes, données de culture, conformité EUDR, forêts, QR, DDS, certificats,
+    entrepôts, boutiques ; pour un admin aussi comptes, référentiels, paiements,
+    e-commerce, enchères, abonnements. Un autre compte ne voit que ses données.
+    """
+    from app.utils.overview_utils import get_overview
+    user = load_current_user()
+    if not user:
+        return jsonify({'error': 'User not found'}), 401
+    return jsonify(get_overview(user))
+
+
 @dashboard_api_bp.route('/latest-updates/<string:model_name>', methods=['GET'])
 @jwt_required()
 def latest_updates(model_name):
