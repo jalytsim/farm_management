@@ -1,4 +1,5 @@
 # backend/api_crop_coefficient.py
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import CropCoefficient, db
@@ -24,6 +25,7 @@ def index():
 
 # Create a new crop coefficient record
 @bp.route('/create', methods=['POST'])
+@jwt_required()
 def create_coefficient():
     data = request.json
     crop_id = data.get('crop_id')
@@ -44,6 +46,7 @@ def create_coefficient():
 
 # Edit an existing crop coefficient record
 @bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_coefficient(id):
     coefficient = CropCoefficient.query.get_or_404(id)
     data = request.json
@@ -72,6 +75,7 @@ def get_coefficient(id):
 
 # Delete a crop coefficient record
 @bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_coefficient(id):
     coefficient = CropCoefficient.query.get_or_404(id)
     db.session.delete(coefficient)

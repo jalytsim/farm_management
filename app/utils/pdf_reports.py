@@ -37,7 +37,7 @@ from reportlab.lib.styles       import getSampleStyleSheet, ParagraphStyle
 from reportlab.lib.enums        import TA_CENTER, TA_LEFT, TA_RIGHT
 from reportlab.platypus         import (
     SimpleDocTemplate, Table, TableStyle, Paragraph,
-    Spacer, Image, HRFlowable, KeepTogether,
+    Spacer, Image, HRFlowable, KeepTogether, PageBreak,
 )
 from reportlab.graphics.shapes import Drawing, String, Circle, PolyLine, Polygon
 from reportlab.pdfbase          import pdfmetrics
@@ -125,7 +125,7 @@ def _logo_image(path: str, w=18*mm, h=18*mm):
         return None
 
 
-def _mapbox_image(coordinates: list, width_px=580):
+def _mapbox_image(coordinates: list, width_px=580, height_px=340, width=None):
     """
     Télécharge la carte Mapbox satellite (PNG) et la retourne en Image ReportLab.
     coordinates : liste de [lon, lat] (format GeoJSON, pas [lat, lon]).
@@ -138,6 +138,11 @@ def _mapbox_image(coordinates: list, width_px=580):
     if not coordinates or len(coordinates) < 3:
         print("[Mapbox] Pas de coordonnées valides")
         return None
+    # ✅ FIX : Mapbox refuse un polygone non fermé ("Invalid GeoJSON", 422) —
+    # cas des polygones dessinés sans répéter le premier point.
+    coordinates = [list(c) for c in coordinates]
+    if coordinates[0] != coordinates[-1]:
+        coordinates.append(coordinates[0])
 
     try:
         geojson = {
@@ -163,8 +168,8 @@ def _mapbox_image(coordinates: list, width_px=580):
 
         url = (
             f"https://api.mapbox.com/styles/v1/mapbox/satellite-streets-v12/static/"
-            f"geojson({encoded})/auto/{width_px}x340"
-            f"?padding=40"
+            f"geojson({encoded})/auto/{width_px}x{height_px}@2x"
+            f"?padding=60"
             f"&access_token={MAPBOX_TOKEN}"
         )
 
@@ -174,8 +179,8 @@ def _mapbox_image(coordinates: list, width_px=580):
 
         if resp.status_code == 200 and resp.headers.get('content-type', '').startswith('image'):
             buf   = io.BytesIO(resp.content)
-            img_w = CONTENT_W
-            img_h = img_w * 340 / width_px
+            img_w = width or CONTENT_W
+            img_h = img_w * height_px / width_px
             img   = Image(buf, width=img_w, height=img_h)
             return img
 
@@ -185,6 +190,28 @@ def _mapbox_image(coordinates: list, width_px=580):
         print(f"[Mapbox] Exception : {e}")
 
     return None
+
+
+# Hauteur utile d'une page (marges haut 18 mm, bas 22 mm) moins titre et légende
+MAP_MAX_H = PAGE_H - MARGIN - 22 * mm - 45 * mm
+
+
+def _map_page(title: str, img, caption: str, styles: dict) -> list:
+    """Une carte sur sa propre page : titre, image (proportions gardées), légende."""
+    img.hAlign = 'CENTER'
+    return [PageBreak(), *_section_bar(title, styles), Spacer(1, 2 * mm), img,
+            Spacer(1, 3 * mm), Paragraph(caption, styles['small'] if 'small' in styles else styles['body'])]
+
+
+def _image_from_base64(data_b64: str, max_w=CONTENT_W, max_h=MAP_MAX_H):
+    """Image ReportLab depuis un PNG base64, à l'échelle sans la déformer."""
+    from reportlab.lib.utils import ImageReader
+    if ',' in data_b64:
+        data_b64 = data_b64.split(',', 1)[1]
+    raw = base64.b64decode(data_b64)
+    iw, ih = ImageReader(io.BytesIO(raw)).getSize()
+    scale = min(max_w / iw, max_h / ih)
+    return Image(io.BytesIO(raw), width=iw * scale, height=ih * scale)
 
 
 def _header_table(logo_left_path, logo_right_path, title: str, subtitle: str) -> Table:
@@ -289,11 +316,13 @@ def _pie_chart_image(data: dict, size=55*mm) -> Image:
 
 def _section_bar(title: str, styles: dict) -> list:
     """Retourne [HRFlowable, Paragraph] pour un titre de section."""
-    return [
-        HRFlowable(width=CONTENT_W, thickness=2, color=GREEN,
-                   spaceAfter=3, spaceBefore=8),
-        Paragraph(title, styles['section']),
-    ]
+    bar = HRFlowable(width=CONTENT_W, thickness=2, color=GREEN,
+                     spaceAfter=3, spaceBefore=8)
+    head = Paragraph(title, styles['section'])
+    # ✅ FIX : un titre ne reste plus seul en bas de page ("Summary Compliance
+    # Table" en bas de la page 1, son tableau en page 2).
+    bar.keepWithNext = head.keepWithNext = 1
+    return [bar, head]
 
 
 def _info_table(rows: list[tuple], col_w=(55*mm, None)) -> Table:
@@ -558,6 +587,31 @@ def _get_outer_rings(coords):
         return [coords]
     return []
 
+def _gfw_fields(gfw_data: dict, key: str) -> dict:
+    """
+    data_fields d'un bloc GFW sous forme de dict. GFW renvoie un dict pour une
+    seule ligne, mais une LISTE de lignes quand la parcelle couvre plusieurs
+    pixels ou que la requête est groupée : on additionne alors les surfaces
+    (area__ha) et on garde la première valeur des autres champs. Avant, la liste
+    faisait planter le PDF EUDR ("'list' object has no attribute 'get'").
+    """
+    block = gfw_data.get(key) or [{}]
+    first = block[0] if isinstance(block, list) and block else {}
+    fields = first.get('data_fields', {}) if isinstance(first, dict) else {}
+    if isinstance(fields, dict):
+        return fields
+    merged = {}
+    for row in fields if isinstance(fields, list) else []:
+        if not isinstance(row, dict):
+            continue
+        for k, v in row.items():
+            if k == 'area__ha' and isinstance(v, (int, float)):
+                merged[k] = (merged.get(k) or 0) + v
+            else:
+                merged.setdefault(k, v)
+    return merged
+
+
 def _extract_eudr_metrics(gfw_data: dict) -> dict:
     """
     Extrait et calcule toutes les métriques EUDR depuis les données GFW brutes.
@@ -590,7 +644,7 @@ def _extract_eudr_metrics(gfw_data: dict) -> dict:
     m['area_ha'] = total_m2 / 10_000
 
     # Tree cover loss
-    tcl = gfw_data.get('tree cover loss', [{}])[0].get('data_fields', {})
+    tcl = _gfw_fields(gfw_data, 'tree cover loss')
     raw_tcl_ha = tcl.get('area__ha', 0) or 0
 
     # ✅ FIX (annotation PDF) : la perte de couverture ne peut pas dépasser la surface
@@ -612,7 +666,7 @@ def _extract_eudr_metrics(gfw_data: dict) -> dict:
     )
 
     # JRC Forest cover
-    jrc = gfw_data.get('jrc global forest cover', [{}])[0].get('data_fields', {})
+    jrc = _gfw_fields(gfw_data, 'jrc global forest cover')
     forest_ha = jrc.get('area__ha', 0) or 0
     m['has_forest']      = forest_ha > 0
     m['forest_cover_ha'] = forest_ha
@@ -622,11 +676,11 @@ def _extract_eudr_metrics(gfw_data: dict) -> dict:
     )
 
     # RADD alerts
-    radd = gfw_data.get('wur radd alerts', [{}])[0].get('data_fields', {})
+    radd = _gfw_fields(gfw_data, 'wur radd alerts')
     m['radd_ha'] = radd.get('area__ha', 0) or 0
 
     # WRI average cover
-    wri = gfw_data.get('wri tropical tree cover', [{}])[0].get('data_fields', {})
+    wri = _gfw_fields(gfw_data, 'wri tropical tree cover')
     m['avg_cover'] = wri.get('avg_cover', 0) or 0
 
     # TSC drivers
@@ -689,7 +743,8 @@ def _extract_eudr_metrics(gfw_data: dict) -> dict:
     if grouped:
         for f in grouped['data_fields']:
             dec   = f.get('wri_tropical_tree_cover_extent__decile', 0)
-            count = f.get('count', 0)
+            # ✅ FIX : la requête groupée nomme la colonne `pixel_count` (avant : `count`)
+            count = f.get('pixel_count', f.get('count', 0)) or 0
             total_pts += count
             if dec and dec != 0:
                 non_zero += count
@@ -983,30 +1038,23 @@ def build_eudr_farm_pdf(
     elems.append(_info_table(risk_rows))
     elems.append(Spacer(1, 5 * mm))
 
-    # ── Satellite map (Première carte) ────────────────────────────────────────
+    # ── Cartes : chacune sur sa propre page, en grand ─────────────────────────
     if m['coordinates']:
-        map_img = _mapbox_image(m['coordinates'])
+        map_img = _mapbox_image(m['coordinates'], width_px=640, height_px=600)
         if map_img:
-            elems += _section_bar('Plot Map: Satellite View', st)
-            elems.append(map_img)
-            elems.append(Spacer(1, 5 * mm))
+            elems += _map_page('Plot Map: Satellite View', map_img,
+                f"Farm {farm_id_val} — plot boundary (green) on satellite imagery. "
+                f"Area: {_farm_area_text(m, farm_info)}.", st)
 
     # ── Forest Heatmap Map (Deuxième carte reçue du frontend) ──────────────────
     if forest_map_base64:
         try:
-            if "," in forest_map_base64:
-                forest_map_base64 = forest_map_base64.split(",")[1]
-            
-            img_data = base64.b64decode(forest_map_base64)
-            buf_img = io.BytesIO(img_data)
-            
-            # Intégration propre de la carte générée par StaticForestMap.jsx
-            forest_img = Image(buf_img, width=CONTENT_W, height=110 * mm)
-            forest_img.hAlign = 'CENTER'
-            
-            elems += _section_bar('Tree Cover Spatial Analysis: Heatmap View', st)
-            elems.append(forest_img)
-            elems.append(Spacer(1, 3 * mm))
+            # ✅ FIX : la carte de StaticForestMap.jsx est carrée — avant, elle était
+            # étirée sur 174 × 110 mm (déformée et floue).
+            forest_img = _image_from_base64(forest_map_base64)
+            elems += _map_page('Tree Cover Spatial Analysis: Heatmap View', forest_img,
+                f"Each point is a satellite pixel inside the plot, coloured by tree cover "
+                f"(WRI tropical tree cover deciles). Average tree cover: {m['avg_cover']:.1f}%.", st)
         except Exception as e:
             print(f"Erreur d'intégration de la carte forestière : {e}")
 
@@ -1065,10 +1113,10 @@ def build_eudr_forest_pdf(
     elems.append(Spacer(1, 5 * mm))
 
     if m['coordinates']:
-        map_img = _mapbox_image(m['coordinates'])
+        map_img = _mapbox_image(m['coordinates'], width_px=640, height_px=600)
         if map_img:
-            elems += _section_bar('Plot Map: Satellite View', st)
-            elems.append(map_img)
+            elems += _map_page('Plot Map: Satellite View', map_img,
+                'Forest boundary (green) on satellite imagery.', st)
 
     doc.build(elems, onFirstPage=_footer_canvas, onLaterPages=_footer_canvas, canvasmaker=_NumberedCanvas)
     return buf.getvalue()
@@ -1102,18 +1150,33 @@ def _carbon_table(vals: dict, width: float = CONTENT_W) -> Table:
 
     net_c = vals['net_c']
     rows = [
-        [Paragraph('<b>Category</b>',                 _styles()['body_bold']),
+        [Paragraph('<b>Flux (last 12 months)</b>',    _styles()['body_bold']),
          Paragraph('<b>Mg C</b>',                     _styles()['body_bold']),
          Paragraph('<b>Mg CO<sub>2</sub>e</b>',       _styles()['body_bold'])],
         [Paragraph('Carbon Emissions (per year)',     _styles()['body']),
          badge_cell(vals['emissions_c'], BADGE_COLORS['emissions']),
          Paragraph(f"{vals['emissions']:.4f}", _styles()['body'])],
-        [Paragraph('Carbon Absorption (per year)',    _styles()['body']),
-         badge_cell(vals['removals_c'], BADGE_COLORS['removals']),
-         Paragraph(f"{vals['removals']:.4f}", _styles()['body'])],
+        [Paragraph('Carbon Absorption (per year, − = removed from the air)', _styles()['body']),
+         badge_cell(_neg(vals['removals_c']), BADGE_COLORS['removals']),
+         Paragraph(f"{_neg(vals['removals']):.4f}", _styles()['body'])],
         [Paragraph(f"Carbon Net Emissions (per year): {_sink_label(net_c)}", _styles()['body']),
          badge_cell(net_c, BADGE_COLORS['net_pos'] if net_c >= 0 else BADGE_COLORS['net_neg']),
          Paragraph(f"{vals['net']:.4f}", _styles()['body'])],
+    ]
+    return _styled_carbon_table(rows, width)
+
+
+def _carbon_stock_table(vals: dict, width: float = CONTENT_W) -> Table:
+    """Stock de référence (baseline) : biomasse aérienne, souterraine, SOC, total."""
+    def c_and_co2e(c, bold=False):
+        b0, b1 = ('<b>', '</b>') if bold else ('', '')
+        return [Paragraph(f'{b0}{c:.4f}{b1}', _styles()['body']),
+                Paragraph(f'{b0}{c * CO2_PER_C:.4f}{b1}', _styles()['body'])]
+
+    rows = [
+        [Paragraph(f"<b>Carbon pool ({vals.get('end_date') or 'latest reading'})</b>", _styles()['body_bold']),
+         Paragraph('<b>Mg C</b>',                     _styles()['body_bold']),
+         Paragraph('<b>Mg CO<sub>2</sub>e</b>',       _styles()['body_bold'])],
         [Paragraph('Carbon Stock (Aboveground)', _styles()['body']), *c_and_co2e(vals['stock_above_c'])],
         [Paragraph('Carbon Stock (Belowground)', _styles()['body']), *c_and_co2e(vals['stock_below_c'])],
     ]
@@ -1121,9 +1184,17 @@ def _carbon_table(vals: dict, width: float = CONTENT_W) -> Table:
         rows.append([Paragraph(f"Soil Organic Carbon ({(vals.get('soc') or {}).get('depth', '0-30cm')})",
                                _styles()['body']), *c_and_co2e(vals['stock_soc_c'])])
     if vals.get('stock_total_c') is not None:
-        rows.append([Paragraph('<b>Total Carbon Stock</b>', _styles()['body']),
+        rows.append([Paragraph('<b>Total Carbon Baseline Stock</b>', _styles()['body']),
                      *c_and_co2e(vals['stock_total_c'], bold=True)])
+    return _styled_carbon_table(rows, width)
 
+
+def _neg(v):
+    """Absorption affichée en négatif (carbone retiré de l'atmosphère) ; 0 sans signe."""
+    return -v if v else 0.0
+
+
+def _styled_carbon_table(rows: list, width: float = CONTENT_W) -> Table:
     t = Table(rows, colWidths=[width * 0.52, width * 0.24, width * 0.24])
     t.setStyle(TableStyle([
         ('BACKGROUND',   (0, 0), (-1, 0),   GREEN),
@@ -1215,18 +1286,35 @@ def _carbon_summary_elems(carbon: dict, st: dict) -> list:
     elems += _section_bar('Carbon Assessment Summary', st)
     elems.append(_carbon_table(carbon))
     elems.append(Spacer(1, 2 * mm))
+    elems.append(Paragraph('Sign convention: absorption is negative (carbon taken out of the air), '
+                           'emissions are positive; net = emissions + absorption.', st['small']))
+    elems.append(Spacer(1, 5 * mm))
+    elems.append(KeepTogether(_section_bar('Carbon Baseline Stock', st) + [_carbon_stock_table(carbon)]))
+    elems.append(Spacer(1, 2 * mm))
+    elems.append(Paragraph('Carbon stored on the parcel at the latest reading: the baseline against '
+                           'which the absorption of the coming years is measured.', st['small']))
     elems.append(_conversion_note(st))
     elems.append(Spacer(1, 5 * mm))
     return elems
 
 
-def _flux_bar_chart(months, values, title, color, signed=False):
-    """Barres mensuelles en Mg C ; signed : rouge > 0 (source), vert < 0 (puits)."""
+def _flux_bar_chart(months, values, title, color, signed=False, sar=None):
+    """Barres mensuelles en Mg C ; signed : rouge > 0 (source), vert < 0 (puits).
+    sar : drapeaux par mois — barres hachurées quand la lecture vient de Sentinel-1."""
     x = [datetime.strptime(m, '%Y-%m') for m in months]
     fig, ax = plt.subplots(figsize=(3.7, 2.3), facecolor='white')
     bar_colors = [('#e53935' if v > 0 else '#43a047') for v in values] if signed else color
-    ax.bar(x, values, width=20, color=bar_colors, alpha=0.85)
-    if signed:
+    bars = ax.bar(x, values, width=20, color=bar_colors, alpha=0.85)
+    if sar and any(sar):
+        for bar, from_s1 in zip(bars, sar):
+            if from_s1:
+                bar.set_hatch('////')
+                bar.set_edgecolor('#1565c0')
+        from matplotlib.patches import Patch
+        ax.legend(handles=[Patch(facecolor='white', edgecolor='#1565c0', hatch='////',
+                                 label='Sentinel-1 (radar)')],
+                  fontsize=5.5, frameon=False, loc='best')
+    if signed or any(v < 0 for v in values):
         ax.axhline(0, color='#555555', linewidth=0.8)
     ax.set_title(title, fontsize=8, fontweight='bold')
     ax.set_ylabel('Mg C', fontsize=7)
@@ -1272,7 +1360,7 @@ def _annual_flux_tiles(carbon: dict) -> Table:
     net_color = '#e53935' if net_c > 0 else '#2e7d32'
     t = Table([[
         tile('Emissions (12 months)', carbon['emissions_c'], carbon['emissions'], '#e53935'),
-        tile('Absorption (12 months)', carbon['removals_c'], carbon['removals'], '#2e7d32'),
+        tile('Absorption (12 months)', _neg(carbon['removals_c']), _neg(carbon['removals']), '#2e7d32'),
         tile('Net Emissions (12 months)', net_c, carbon['net'], net_color,
              f'<br/><b>{_sink_label(net_c)}</b>', sign='+'),
     ]], colWidths=[CONTENT_W / 3] * 3)
@@ -1301,11 +1389,13 @@ def _carbon_flux_elems(carbon: dict, st: dict) -> list:
         return elems
 
     months = [m['month'] for m in monthly]
+    sar = [bool(m.get('sar_filled')) for m in monthly]
     charts = [
-        _flux_bar_chart(months, [m['emissions_c'] for m in monthly], 'Carbon Emissions', '#e53935'),
-        _flux_bar_chart(months, [m['removals_c'] for m in monthly], 'Carbon Absorption', '#43a047'),
+        _flux_bar_chart(months, [m['emissions_c'] for m in monthly], 'Carbon Emissions', '#e53935', sar=sar),
+        _flux_bar_chart(months, [_neg(m['removals_c']) for m in monthly],
+                        'Carbon Absorption (− = absorbed)', '#43a047', sar=sar),
         _flux_bar_chart(months, [m['net_c'] for m in monthly],
-                        'Carbon Net Emissions (+ source / − sink)', None, signed=True),
+                        'Carbon Net Emissions (+ source / − sink)', None, signed=True, sar=sar),
         _cumulative_chart(months, [m['net_c'] for m in monthly]),
     ]
     grid = Table([charts[:2], charts[2:]], colWidths=[CONTENT_W / 2] * 2)
@@ -1321,11 +1411,12 @@ def _carbon_flux_elems(carbon: dict, st: dict) -> list:
     w = CONTENT_W / 6
     elems.append(_simple_table(
         ['Month', 'Emissions (Mg C)', 'Absorption (Mg C)', 'Net (Mg C)', 'Net (Mg CO2e)', 'Status'],
-        [[m['month'] + ('*' if m.get('interpolated') else ''), _fmt(m['emissions_c'], 4),
-          _fmt(m['removals_c'], 4), _fmt(m['net_c'], 4, signed=True),
+        [[m['month'] + ('*' if m.get('interpolated') else '') + ('†' if m.get('sar_filled') else ''),
+          _fmt(m['emissions_c'], 4),
+          _fmt(_neg(m['removals_c']), 4), _fmt(m['net_c'], 4, signed=True),
           _fmt(m['net_co2e'], 4, signed=True), _sink_label(m['net_c'])]
          for m in monthly]
-        + [[total_label, f"<b>{total['emissions_c']:.4f}</b>", f"<b>{total['removals_c']:.4f}</b>",
+        + [[total_label, f"<b>{total['emissions_c']:.4f}</b>", f"<b>{_neg(total['removals_c']):.4f}</b>",
             f"<b>{total['net_c']:+.4f}</b>", f"<b>{total['net_co2e']:+.4f}</b>",
             f"<b>{_sink_label(total['net_c'])}</b>"]],
         [w * 0.8, w * 1.05, w * 1.05, w, w * 1.05, w * 1.05]))
@@ -1335,6 +1426,9 @@ def _carbon_flux_elems(carbon: dict, st: dict) -> list:
     if any(m.get('interpolated') for m in monthly):
         notes += (' * Cloudy month without a usable reading (this month or the same month a year '
                   'earlier): stock interpolated between the neighbouring months.')
+    if any(sar):
+        notes += (' † Cloudy month read by Sentinel-1 radar instead of Sentinel-2 (hatched bars): '
+                  'radar sees through clouds and is calibrated on the cloud-free months of this parcel.')
     if not complete:
         notes += (f' Only {len(monthly)} of the last 12 months could be computed (longer cloudy gaps): '
                   'the yearly figures above compare the mean stock of the last 12 months with the '
@@ -1389,13 +1483,16 @@ def _carbon_assessment_elems(carbon: dict, st: dict) -> list:
     else:
         interp += [
             ('<b>Gross Emissions</b>', f'Loss of biomass carbon stock over the year, {period} (max(−ΔStock, 0)).'),
-            ('<b>Gross Removals</b>',  f'Gain of biomass carbon stock over the year, {period} (max(ΔStock, 0)).'),
+            ('<b>Gross Removals</b>',  f'Gain of biomass carbon stock over the year, {period} (max(ΔStock, 0)), '
+                                       'reported as a negative number (carbon removed from the air).'),
         ]
     sar = carbon.get('sar_filled_months') or []
     if sar:
         interp.append(('<b>Cloudy Months</b>',
-                       f'{len(sar)} cloudy month(s) filled with Sentinel-1 radar (sees through clouds), '
-                       'using a per-parcel regression of each index on Sentinel-1 VH backscatter and RVI.'))
+                       f'{len(sar)} cloudy month(s) read with Sentinel-1 radar (sees through clouds) and '
+                       'shown on top of the Sentinel-2 readings: per-parcel regression of each index on '
+                       'Sentinel-1 VH backscatter and RVI, or, when the parcel has too few cloud-free '
+                       'months, the index scaled from the radar vegetation index (RVI).'))
     interp += [
         ('<b>Net Flux</b>',        f'Emissions − Removals: {"positive (net source)" if net_positive else "negative (net sink)"}. '
                                    f"Current value: {carbon['net_c']:.4f} Mg C = {net:.4f} Mg CO<sub>2</sub>e."),
@@ -1472,8 +1569,18 @@ def _carbon_history_elems(carbon: dict, st: dict) -> list:
     dates = [datetime.strptime(h['date'][:10], '%Y-%m-%d') for h in history]
     biomass = [h['stock_co2e_mg'] / CO2_PER_C for h in history]
     fig, ax = plt.subplots(figsize=(7.5, 3.1), facecolor='white')
-    ax.plot(dates, biomass, color='#2d7a2d', linewidth=1.4, marker='o', markersize=2.5,
-            label='Biomass stock (AGB + BGB)')
+    ax.plot(dates, biomass, color='#2d7a2d', linewidth=1.4, label='Biomass stock (AGB + BGB)')
+    s1 = [bool(h.get('sar_filled')) for h in history]
+    ax.scatter([d for d, f in zip(dates, s1) if not f], [b for b, f in zip(biomass, s1) if not f],
+               s=8, color='#2d7a2d', zorder=3, label='Sentinel-2 reading')
+    if any(s1):
+        ax.scatter([d for d, f in zip(dates, s1) if f], [b for b, f in zip(biomass, s1) if f],
+                   s=16, facecolors='white', edgecolors='#1565c0', linewidths=1, zorder=4,
+                   label='Sentinel-1 radar (cloudy month)')
+    monthly = carbon.get('monthly_flux') or []
+    if monthly:
+        ax.axvspan(datetime.strptime(monthly[0]['month'], '%Y-%m'), dates[-1],
+                   color='#43a047', alpha=0.08, label='Last 12 months')
     if soc_c:
         ax.plot(dates, [b + soc_c for b in biomass], color='#8d6e63', linewidth=1.4,
                 label='Total stock (biomass + SOC)')
@@ -1484,7 +1591,7 @@ def _carbon_history_elems(carbon: dict, st: dict) -> list:
     ax.set_ylabel('Mg C', fontsize=8)
     ax.tick_params(labelsize=7)
     ax.grid(alpha=0.3)
-    ax.legend(fontsize=7, frameon=False, loc='upper left')
+    ax.legend(fontsize=6.5, frameon=False, loc='upper center', bbox_to_anchor=(0.5, -0.08), ncol=3)
     fig.tight_layout()
 
     elems = [KeepTogether(_section_bar('Carbon Stock: 5-Year History', st) + [_line_chart_image(fig)])]
@@ -1495,6 +1602,13 @@ def _carbon_history_elems(carbon: dict, st: dict) -> list:
             f"Trend {carbon.get('history_from')} → {carbon.get('history_to')}: "
             f"<b>{trend / CO2_PER_C:+.4f} Mg C / year</b> ({trend:+.4f} Mg CO<sub>2</sub>e / year), "
             f"{direction}.", st['body']))
+    if carbon.get('removals_c') is not None:
+        win = (f"{monthly[0]['month']} → {monthly[-1]['month']}" if monthly
+               else f"{carbon.get('start_date')} → {carbon.get('end_date')}")
+        elems.append(Paragraph(
+            f"Carbon absorbed over the last 12 months ({win}): "
+            f"<b>{_neg(carbon['removals_c']):.4f} Mg C</b> ({_neg(carbon['removals']):.4f} Mg CO<sub>2</sub>e); "
+            f"net balance <b>{carbon['net_c']:+.4f} Mg C</b>, {_sink_label(carbon['net_c'])}.", st['body']))
     elems.append(Spacer(1, 3 * mm))
     if yearly:
         def c(v, signed=False):

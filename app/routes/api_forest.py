@@ -3,7 +3,7 @@ import os
 from flask import Blueprint, jsonify, request
 from flask_cors import cross_origin
 from flask_jwt_extended import jwt_required, get_jwt_identity
-from app.models import Forest, User, Point
+from app.models import db, Forest, User, Point
 from app.utils import forest_utils, point_utils
 from werkzeug.utils import secure_filename
 
@@ -24,23 +24,28 @@ def index():
     identity = get_jwt_identity()  # Returns {'id': user.id, 'user_type': user.user_type}
     user_id = identity['id']     
     page = request.args.get('page', 1, type=int)
-    
+    # per_page et search : mêmes paramètres que /api/farm/ (6 par défaut, comme avant)
+    per_page = min(max(request.args.get('per_page', 6, type=int), 1), 100)
+    search = request.args.get('search', '').strip()
+
     user = User.query.get(user_id)
-    if user.is_admin:
-        forests = Forest.query.paginate(page=page, per_page=6)
-    else:
-        forests = Forest.query.filter_by(created_by=user_id).paginate(page=page, per_page=6)
+    query = Forest.query if user.is_admin else Forest.query.filter_by(created_by=user_id)
+    if search:
+        like = f'%{search}%'
+        query = query.filter(db.or_(Forest.name.ilike(like), Forest.tree_type.ilike(like)))
+    forests = query.order_by(Forest.id).paginate(page=page, per_page=per_page, error_out=False)
 
     forests_list = [{
         "id": forest.id,
         "name": forest.name,
         "tree_type": forest.tree_type,
     } for forest in forests.items]
-    
+
     return jsonify(
         forests=forests_list,
-        total_pages=forests.pages,  # Return the total number of pages
-        current_page=forests.page,  # Return the current page
+        total_pages=forests.pages,
+        current_page=forests.page,
+        total_forests=forests.total,
     )
 
 

@@ -1,3 +1,4 @@
+import re
 import time
 from datetime import datetime
 from decimal import Decimal, InvalidOperation
@@ -9,7 +10,7 @@ from flask_jwt_extended import jwt_required, get_jwt_identity
 from app import db
 from app.models import (
     WarehouseReceipt, WarehouseReceiptFarm, WarehouseReceiptMeasurement,
-    Store, Crop, CropVariety, Grade, Farm, User, QualityParameter,
+    Store, Crop, CropVariety, Grade, Farm, District, User, QualityParameter,
     FeaturePrice, PaidFeatureAccess,
     RECEIPT_STATUSES, DEPOSITOR_TYPES, OPEN_RECEIPT_STATUSES,
 )
@@ -64,7 +65,8 @@ def warehouse_stock_kg(store_id):
     """Weight still held in the warehouse: everything issued and not yet released."""
     rows = (db.session.query(
         db.func.coalesce(db.func.sum(WarehouseReceipt.net_weight_kg
-                                     - WarehouseReceipt.released_weight_kg), 0))
+                                     - WarehouseReceipt.released_weight_kg
+                                     - WarehouseReceipt.transferred_weight_kg), 0))
         .filter(WarehouseReceipt.store_id == store_id,
                 WarehouseReceipt.status.in_(OPEN_RECEIPT_STATUSES))
         .scalar())
@@ -349,6 +351,50 @@ def _verification_price():
             {'currency': feature.default_currency, 'duration_days': feature.duration_days})
 
 
+# Commodities covered by the EU Deforestation Regulation (EU 2023/1115).
+EUDR_COMMODITIES = ('coffee', 'cocoa', 'cacao', 'palm', 'soy', 'rubber', 'cattle', 'wood', 'timber')
+
+
+def _compliance_class(text):
+    """Free-text assessment -> 'compliant' | 'not_compliant' | 'pending'.
+    'non compliant' is tested first: it also contains the word 'compliant'."""
+    t = (text or '').lower()
+    if not t:
+        return 'pending'
+    if re.search(r'non[- ]?compliant|not compliant|high risk|deforest', t):
+        return 'not_compliant'
+    if re.search(r'compliant|low risk|no risk|negligible', t):
+        return 'compliant'
+    return 'pending'
+
+
+def _eudr_status(receipt):
+    """EUDR status of the whole lot, from its farms of origin. Public: it says
+    whether the goods may enter the EU, without naming or locating any farm.
+      compliant      every farm has a compliant assessment
+      not_compliant  at least one farm is assessed non-compliant
+      pending        no farm recorded, or some farms not yet assessed"""
+    crop = (receipt.crop.name if receipt.crop else '') or ''
+    applies = any(c in crop.lower() for c in EUDR_COMMODITIES)
+    classes = []
+    for rf in receipt.farms:
+        farm = Farm.query.filter_by(farm_id=rf.farm_id).first() if rf.farm_id else None
+        report = farm.farm_report if farm else None
+        classes.append(_compliance_class(report.eudr_compliance_assessment if report else None))
+    if classes and 'not_compliant' in classes:
+        status = 'not_compliant'
+    elif classes and all(c == 'compliant' for c in classes):
+        status = 'compliant'
+    else:
+        status = 'pending'
+    return {
+        "applies": applies,
+        "status": status,
+        "farms_total": len(classes),
+        "farms_compliant": classes.count('compliant'),
+    }
+
+
 def _public_summary(receipt):
     store = receipt.store
     return {
@@ -361,6 +407,8 @@ def _public_summary(receipt):
         "commodity": receipt.crop.name if receipt.crop else None,
         "variety": receipt.variety.name if receipt.variety else None,
         "received_at": receipt.received_at.isoformat() if receipt.received_at else None,
+        "eudr": _eudr_status(receipt),
+        "quality": receipt.quality_dict(),
     }
 
 
@@ -374,10 +422,32 @@ def _full_detail(receipt):
         "depositor": receipt.depositor_name,
         "depositor_type": receipt.depositor_type,
         "quality": [m.to_dict() for m in receipt.measurements],
-        "farms": [{"farm_id": f.farm_id, "farm_name": f.farm_name,
-                   "weight_kg": float(f.weight_kg or 0)} for f in receipt.farms],
+        "farms": [_farm_traceability(f) for f in receipt.farms],
     })
     return data
+
+
+def _farm_traceability(receipt_farm):
+    """What the paid verification shows for each farm of origin: its ID, where
+    it is, its EUDR compliance status and its carbon balance. The carbon keys
+    stay None until a stored carbon assessment exists for the farm."""
+    farm = Farm.query.filter_by(farm_id=receipt_farm.farm_id).first()
+    district = District.query.get(farm.district_id) if farm and farm.district_id else None
+    report = farm.farm_report if farm else None
+    return {
+        "farm_id": receipt_farm.farm_id,
+        "location": {
+            "subcounty": farm.subcounty if farm else None,
+            "district": district.name if district else None,
+            "region": district.region if district else None,
+            "country": farm.country if farm else None,
+            "geolocation": farm.geolocation if farm else None,
+        },
+        "compliance": report.eudr_compliance_assessment if report else None,
+        "compliance_assessed_at": report.date_updated.isoformat() if report and report.date_updated else None,
+        "carbon_stock_co2e_t": None,     # total carbon stock, tonnes CO2e
+        "carbon_net_co2e_t": None,       # net flux over the last year: < 0 = sink (removes more than it emits)
+    }
 
 
 @bp.route('/verify/<serial>', methods=['GET'])
@@ -536,10 +606,19 @@ def release_receipt(id):
                          if request.data else None, 'Weight', Decimal('0.001'))
     if error:
         return jsonify({"message": error}), 400
+    # Weight committed to unpaid OTC contracts cannot leave the warehouse.
+    from app.models import otc_reserved_kg
+    reserved = otc_reserved_kg(receipt.id)
+    releasable = remaining - reserved
     if weight is None:
-        weight = remaining
-    if weight > remaining:
+        weight = releasable
+    if weight > releasable:
+        if reserved > ZERO:
+            return jsonify({"message": f"Only {releasable} kg can be released: {reserved} kg are "
+                                       f"committed to an OTC contract awaiting payment."}), 409
         return jsonify({"message": f"Only {remaining} kg are left on this receipt."}), 400
+    if weight <= ZERO:
+        return jsonify({"message": "Nothing can be released from this receipt."}), 400
 
     receipt.released_weight_kg = (receipt.released_weight_kg or ZERO) + weight
     receipt.status = 'released' if receipt.remaining_weight_kg <= ZERO else 'partially_released'
@@ -563,6 +642,10 @@ def cancel_receipt(id):
         return jsonify({"message": f"A receipt marked '{receipt.status}' cannot be cancelled."}), 400
     if receipt.status == 'pledged':
         return jsonify({"message": "This receipt is pledged as collateral."}), 409
+    from app.models import otc_reserved_kg
+    if otc_reserved_kg(receipt.id) > ZERO:
+        return jsonify({"message": "This receipt is committed to an OTC contract awaiting payment. "
+                                   "Cancel the contract first."}), 409
 
     receipt.status = 'cancelled'
     note = (request.get_json(silent=True) or {}).get('note')
@@ -583,7 +666,8 @@ def warehouse_stock(store_id):
 
     rows = (db.session.query(
         WarehouseReceipt.crop_id, WarehouseReceipt.variety_id, WarehouseReceipt.grade_id,
-        db.func.sum(WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg),
+        db.func.sum(WarehouseReceipt.net_weight_kg - WarehouseReceipt.released_weight_kg
+                    - WarehouseReceipt.transferred_weight_kg),
         db.func.count(WarehouseReceipt.id))
         .filter(WarehouseReceipt.store_id == store_id,
                 WarehouseReceipt.status.in_(OPEN_RECEIPT_STATUSES))

@@ -1,3 +1,4 @@
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import ProduceCategory, db, Crop
@@ -16,6 +17,7 @@ def index():
     return jsonify(crops=crops_list, categories=categories_list)
 
 @api_crop_bp.route('/create', methods=['POST'])
+@jwt_required()
 def create_crop():
     data = request.json
     name = data.get('name')
@@ -33,6 +35,7 @@ def create_crop():
     return jsonify({"msg": "Crop created successfully!"}), 201
 
 @api_crop_bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_crop(id):
     crop = Crop.query.get_or_404(id)
     data = request.json
@@ -55,6 +58,7 @@ def get_crop(id):
     return jsonify(crop_data)
 
 @api_crop_bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_crop(id):
     crop = Crop.query.get_or_404(id)
     db.session.delete(crop)
@@ -86,6 +90,7 @@ def get_crop_by_id(category_id):
         }), 404
 
 @api_crop_bp.route('/count/by-user/<int:user_id>', methods=['GET'])
+@jwt_required()
 def count_crops_by_user(user_id):
     count = Crop.query.filter_by(created_by=user_id).count()
     return jsonify({

@@ -56,8 +56,14 @@ def _alembic_compare_type(context, inspected_column, metadata_column,
 def start_scheduler(app):
     if os.environ.get("RUN_MAIN") == "true":
         scheduler = BackgroundScheduler()
-        scheduler.add_job(lambda: run_weather_check(app), 'cron', hour=22, minute=59)
-        scheduler.add_job(lambda: run_gdd_pest_check(app), 'cron', hour=23, minute=00)
+        # Alertes météo / ravageurs par SMS (fermier + admin) : une requête météo et
+        # potentiellement un SMS PAR FERME. Désactivées par défaut depuis l'import de
+        # 53 000 fermes ; WEATHER_SMS_ALERTS=1 dans .env pour les réactiver.
+        if os.environ.get("WEATHER_SMS_ALERTS") == "1":
+            scheduler.add_job(lambda: run_weather_check(app), 'cron', hour=22, minute=59)
+            scheduler.add_job(lambda: run_gdd_pest_check(app), 'cron', hour=23, minute=00)
+        else:
+            print("[i] Alertes SMS meteo/ravageurs desactivees (WEATHER_SMS_ALERTS != 1).")
 
         # Abonnements : crée chaque matin les prochaines livraisons
         from app.routes.subscriptions import run_subscription_cycle
@@ -105,7 +111,8 @@ def register_blueprints(app):
         api_blog, api_hscode,
         ecommerce, ecommerce_customers,
         auction, api_tree_co2,ecommerce_stats,api_crop_variety,api_quality,api_receipt,
-        api_warehouse, subscriptions,
+        api_warehouse, subscriptions, quality_seed, api_pricing,
+        membership, otc,
     )
 
     blueprints = [
@@ -126,7 +133,8 @@ def register_blueprints(app):
         api_blog.bp, api_hscode.bp,
         ecommerce.bp, ecommerce_customers.bp,
         auction.bp, api_tree_co2.bp,ecommerce_stats.bp,api_crop_variety.bp, api_quality.bp,api_receipt.bp,
-        api_warehouse.bp, subscriptions.bp,
+        api_warehouse.bp, subscriptions.bp, quality_seed.bp, api_pricing.bp,
+        membership.bp, otc.bp,
     ]
 
     for blueprint in blueprints:
@@ -198,6 +206,32 @@ def register_binary_transport(app):
         return response
 
 
+def register_json_compression(app, min_size=20_000):
+    """
+    Compresse en gzip les grosses réponses JSON (listes de 50 000+ fermes…).
+    nginx (serveur partagé) ne compresse que le HTML : on le fait ici.
+    Enregistré en premier → exécuté en dernier parmi les after_request.
+    """
+    import gzip
+    from flask import request
+
+    @app.after_request
+    def _gzip_json(response):
+        if (response.mimetype != 'application/json' or response.direct_passthrough
+                or response.status_code < 200 or response.status_code >= 300
+                or 'Content-Encoding' in response.headers
+                or 'gzip' not in request.headers.get('Accept-Encoding', '').lower()):
+            return response
+        data = response.get_data()
+        if len(data) < min_size:
+            return response
+        response.set_data(gzip.compress(data, compresslevel=5))
+        response.headers['Content-Encoding'] = 'gzip'
+        response.headers['Content-Length'] = str(len(response.get_data()))
+        response.vary.add('Accept-Encoding')
+        return response
+
+
 def create_app():
     lock_path = os.path.join(tempfile.gettempdir(), "farm_scheduler.lock")
     if os.path.exists(lock_path):
@@ -205,6 +239,7 @@ def create_app():
 
     app = Flask(__name__)
     app.config.from_object(Config)
+    register_json_compression(app)
 
     # 🔒 Les valeurs par défaut de SECRET_KEY / JWT_SECRET_KEY sont dans le code
     # (donc sur GitHub) : sans variables d'environnement, n'importe qui pourrait
@@ -222,6 +257,8 @@ def create_app():
 
     with app.app_context():
         from app.models import User  # noqa: F401
+        from app.utils import map_cache
+        map_cache.register_invalidation()   # cache des cartes vidé à chaque écriture de Point
 
     start_scheduler(app)
 

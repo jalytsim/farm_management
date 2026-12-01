@@ -72,7 +72,7 @@ def index():
     identity = get_jwt_identity()
     user_id  = identity['id']
     page     = request.args.get('page', 1, type=int)
-    per_page = request.args.get('per_page', 6, type=int)
+    per_page = min(max(request.args.get('per_page', 6, type=int), 1), 100)
     search   = request.args.get('search', '').strip()
 
     user = User.query.get(user_id)
@@ -82,6 +82,14 @@ def index():
         query = Farm.query
     else:
         query = Farm.query.filter_by(created_by=user_id)
+
+    # ── Filtres de la page Farms (colonne gauche) ──────────────────────────
+    farmergroup_id = request.args.get('farmergroup_id', type=int)
+    district_id = request.args.get('district_id', type=int)
+    if farmergroup_id:
+        query = query.filter(Farm.farmergroup_id == farmergroup_id)
+    if district_id:
+        query = query.filter(Farm.district_id == district_id)
 
     # ── Recherche serveur sur plusieurs colonnes ───────────────────────────
     if search:
@@ -95,6 +103,12 @@ def index():
                 Farm.government_id.ilike(like),
             )
         )
+        # FarmSelect : d'abord les noms qui COMMENCENT par la recherche, puis les farm_id
+        query = query.order_by(
+            case((Farm.name.ilike(f'{search}%'), 0), (Farm.farm_id.ilike(f'{search}%'), 1), else_=2),
+            Farm.name)
+    else:
+        query = query.order_by(Farm.id)
 
     farms = query.paginate(page=page, per_page=per_page, error_out=False)
 
@@ -117,17 +131,51 @@ def all():
 
     user = User.query.get(user_id)
 
-    if user.is_admin:
-        farms = Farm.query.all()
-    else:
-        farms = Farm.query.filter_by(created_by=user_id).all()
-
-    farms_list = [serialize_farm(farm) for farm in farms]
+    # Colonnes seules (pas d'objets ORM) : 50 000+ fermes en ~1 s au lieu de ~10 s.
+    cols = [Farm.farm_id] + [getattr(Farm, attr) for _, attr in FARM_FIELDS]
+    query = db.session.query(*cols)
+    if not user.is_admin:
+        query = query.filter(Farm.created_by == user_id)
+    keys = ['id'] + [json_key for json_key, _ in FARM_FIELDS]
+    farms_list = [dict(zip(keys, row)) for row in query.order_by(Farm.id)]
 
     return jsonify(
         farms=farms_list,
         total_farms=len(farms_list),
     )
+
+
+@bp.route('/alert-targets')
+@jwt_required()
+def alert_targets():
+    """
+    Fermes à surveiller pour les alertes météo / ravageurs, en une requête :
+    position GPS, téléphone et cultures (avant : 2 à 3 requêtes par ferme côté navigateur).
+      → {farms: [{id, name, lat, lon, phonenumber, crops}], skipped: [{id, name, reason}], total}
+    """
+    from sqlalchemy import text
+    user = User.query.get(get_jwt_identity()['id'])
+    scope = '' if user.is_admin else 'WHERE f.created_by = :uid'
+    rows = db.session.execute(text(
+        'SELECT f.farm_id, f.name, f.geolocation, f.phonenumber, f.phonenumber2, '
+        '       GROUP_CONCAT(DISTINCT c.name ORDER BY c.name SEPARATOR "|") '
+        'FROM farm f '
+        'LEFT JOIN farmdata fd ON fd.farm_id = f.farm_id '
+        'LEFT JOIN crop c ON c.id = fd.crop_id '
+        f'{scope} GROUP BY f.id ORDER BY f.id'), {'uid': user.id})
+    farms, skipped = [], []
+    for farm_id, name, geo, phone1, phone2, crops in rows:
+        try:
+            lat, lon = (float(v) for v in (geo or '').split(','))
+            if not (-90 <= lat <= 90 and -180 <= lon <= 180):
+                raise ValueError
+        except ValueError:
+            skipped.append({'id': farm_id, 'name': name,
+                            'reason': 'missing geolocation' if not geo else f'invalid geolocation "{geo}"'})
+            continue
+        farms.append({'id': farm_id, 'name': name, 'lat': round(lat, 5), 'lon': round(lon, 5),
+                      'phonenumber': phone1 or phone2, 'crops': crops.split('|') if crops else []})
+    return jsonify(farms=farms, skipped=skipped, total=len(farms) + len(skipped))
 
 
 @bp.route('/create', methods=['POST'])
@@ -260,7 +308,15 @@ def get_farm_by_id(farm_id):
 
 
 @bp.route('/<farm_id>/allprop', methods=['GET'])
+@jwt_required()
 def get_farm_props(farm_id):
+    from app.utils.report_access import check_owner_access
+    farm = Farm.query.filter_by(farm_id=farm_id).first()
+    if not farm:
+        return jsonify({'status': 'error', 'message': 'Farm not found'}), 404
+    denied = check_owner_access(farm, 'farm')
+    if denied:
+        return denied
     data = farm_utils.get_all_farm_properties(farm_id)
 
     if data:

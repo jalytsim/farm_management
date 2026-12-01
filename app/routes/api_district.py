@@ -1,4 +1,5 @@
 # routes/crop_routes.py
+from flask_jwt_extended import jwt_required
 from flask import Blueprint, jsonify, render_template, request, redirect, url_for, flash
 from flask_login import login_required
 from app.routes.admin import admin_required
@@ -20,6 +21,7 @@ def api_view_district(district_id):
         return jsonify({"msg": "District not found"}), 404
 
 @bp.route('/', methods=['POST'])
+@jwt_required()
 def api_create_district_route():
     data = request.json
     name = data.get('name')
@@ -28,6 +30,7 @@ def api_create_district_route():
     return jsonify({"msg": "District created successfully"}), 201
 
 @bp.route('/<int:district_id>', methods=['PUT'])
+@jwt_required()
 def api_dit_district_route(district_id):
     data = request.json
     name = data.get('name')
@@ -39,6 +42,7 @@ def api_dit_district_route(district_id):
         return jsonify({"msg": "District not found"}), 404
 
 @bp.route('/<int:district_id>', methods=['DELETE'])
+@jwt_required()
 def api_delete_district_route(district_id):
     deleted = delete_district(district_id)
     if deleted:

@@ -1,3 +1,4 @@
+from flask_jwt_extended import jwt_required
 from datetime import datetime
 from flask import Blueprint, jsonify, request
 from app.models import db, FarmReport
@@ -11,6 +12,7 @@ api_farmreport_bp = Blueprint('api_farmreport', __name__, url_prefix='/api/farmr
 
 # 🟢 Récupérer tous les rapports
 @api_farmreport_bp.route('/', methods=['GET'])
+@jwt_required()
 def index():
     reports = FarmReport.query.all()
     reports_list = []
@@ -41,7 +43,10 @@ def create_farmreport():
     
     # Vérifier si un rapport existe déjà pour cette ferme
     farm_id_1 = data.get('farm_id')
-    farm_id = int(getId(farm_id_1)[0])
+    found = getId(farm_id_1) if farm_id_1 else None
+    if not found:
+        return jsonify({"error": "Farm not found"}), 404     # avant : TypeError → erreur 500
+    farm_id = int(found[0])
     
     print("this is farm_id",farm_id)
     if not farm_id:
@@ -105,6 +110,7 @@ def create_farmreport():
 
 # 🟡 Récupérer un rapport par ID
 @api_farmreport_bp.route('/<int:id>', methods=['GET'])
+@jwt_required()
 def get_farmreport(id):
     report = FarmReport.query.get_or_404(id)
     return jsonify({
@@ -127,6 +133,7 @@ def get_farmreport(id):
 
 # 🟠 Modifier un rapport
 @api_farmreport_bp.route('/<int:id>/edit', methods=['PUT'])
+@jwt_required()
 def edit_farmreport(id):
     report = FarmReport.query.get_or_404(id)
     data = request.json
@@ -156,6 +163,7 @@ def edit_farmreport(id):
 
 # 🔴 Supprimer un rapport
 @api_farmreport_bp.route('/<int:id>/delete', methods=['DELETE'])
+@jwt_required()
 def delete_farmreport(id):
     report = FarmReport.query.get_or_404(id)
     db.session.delete(report)
@@ -165,6 +173,7 @@ def delete_farmreport(id):
 
 # 🔍 Récupérer un rapport par ferme
 @api_farmreport_bp.route('/byfarm/<int:farm_id>', methods=['GET'])
+@jwt_required()
 def get_farmreport_by_farm(farm_id):
     report = FarmReport.query.filter_by(farm_id=farm_id).first()
     if report:
@@ -196,6 +205,7 @@ def get_farmreport_by_farm(farm_id):
 
 # 📊 Compter tous les rapports
 @api_farmreport_bp.route('/count/total', methods=['GET'])
+@jwt_required()
 def count_all_reports():
     total = FarmReport.query.count()
     return jsonify({

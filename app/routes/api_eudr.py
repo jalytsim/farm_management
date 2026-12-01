@@ -1,3 +1,4 @@
+import re
 # api/eudr.py
 import base64
 import json
@@ -72,6 +73,25 @@ def _owned_query(user):
     """DDS visibles par le compte : toutes pour un admin, les siennes sinon."""
     query = EUDRStatement.query
     return query if user.is_admin else query.filter(EUDRStatement.created_by == user.id)
+
+
+DDS_UUID_RE = re.compile(r'^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$')
+
+
+def _bad_dds_id(dds_id):
+    """
+    400 lisible si ce n'est pas un identifiant DDS (UUID de 36 caractères).
+    Avant : la valeur partait telle quelle et TRACES renvoyait
+    « SAXParseException … 'test' is not facet-valid … UuidType ».
+    """
+    if dds_id and DDS_UUID_RE.match(str(dds_id).strip()):
+        return None
+    return jsonify({
+        "status": 400,
+        "error": "This is not a DDS identifier.",
+        "hint": "A DDS identifier has 36 characters, like 3f2b1c4d-5e6f-4a7b-8c9d-0e1f2a3b4c5d. "
+                "To search with your own reference, use the internal reference search.",
+    }), 400
 
 
 def _forbidden_dds(dds_id):
@@ -183,6 +203,9 @@ def identity_check():
     }
     dds_id = request.args.get('dds_id')
     if dds_id:
+        bad = _bad_dds_id(dds_id)
+        if bad:
+            return bad
         response = eudr_client.get_by_dds_identifier(dds_id)
         fault = extract_soap_fault(response.text)
         if fault:
@@ -427,6 +450,9 @@ def amend_statement():
     data = request.json
     geojson = data.get("geojson")
     dds_id = data.get("ddsIdentifier")
+    bad = _bad_dds_id(dds_id)
+    if bad:
+        return bad
     statement = data.get("statement")
     identity = get_jwt_identity()
     user_id = identity['id'] if identity else None
@@ -528,6 +554,9 @@ def amend_statement():
 @api_eudr_bp.route('/retract/<dds_id>', methods=['DELETE'])
 @permission_required(DDS_PERMISSION)
 def retract_statement(dds_id):
+    bad = _bad_dds_id(dds_id)
+    if bad:
+        return bad
     denied = _forbidden_dds(dds_id)
     if denied:
         return denied
@@ -666,6 +695,9 @@ def get_by_internal_reference(reference):
 @api_eudr_bp.route('/info/by-dds-id/<dds_id>', methods=['GET'])
 @permission_required(DDS_PERMISSION)
 def get_by_dds_identifier(dds_id):
+    bad = _bad_dds_id(dds_id)
+    if bad:
+        return bad
     user = load_current_user()
     if not user:
         return jsonify({"msg": "Account not found"}), 401
@@ -806,7 +838,8 @@ def list_statements():
     user = load_current_user()
     if not user:
         return jsonify({"msg": "Account not found"}), 401
-    statements = _owned_query(user).all()
+    # Plus récentes d'abord (historique de la page DDS)
+    statements = _owned_query(user).order_by(EUDRStatement.created_at.desc()).all()
     results = []
     for s in statements:
         results.append({
@@ -825,6 +858,15 @@ def list_statements():
             "scientific_name": s.scientific_name,
             "common_name": s.common_name,
             "producers_json": s.producers_json,
+            # Historique : statut TRACES, codes de vérification et mesures (pour modifier / dupliquer)
+            "status": s.status,
+            "status_date": s.status_date,
+            "reference_number": s.reference_number,
+            "verification_code": s.verification_code,
+            "net_weight": s.net_weight,
+            "volume": s.volume,
+            "supplementary_unit": s.supplementary_unit,
+            "supplementary_unit_qualifier": s.supplementary_unit_qualifier,
             "created_at": s.created_at,
             "updated_at": s.updated_at
         })
