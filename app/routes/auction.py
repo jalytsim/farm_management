@@ -531,8 +531,12 @@ def deposit_success():
         return redirect(f"{site_url()}/auction/deposit/error?error=Missing+token")
     try:
         reg = AuctionRegistration.query.filter_by(dpo_trans_token=trans_token).first()
-        if reg:
-            _confirm_deposit(reg.id)
+        # URL publique : la caution n'est encaissée (droit d'enchérir ouvert)
+        # que si DPO le confirme ; sinon la page de retour continue via /deposit/verify.
+        if reg and reg.deposit_status != 'held':
+            verification = DPOPayment().verify_payment(trans_token)
+            if verification.get("success") and verification.get("status") == "verified":
+                _confirm_deposit(reg.id)
         return redirect(f"{site_url()}/auction/deposit/success?TransactionToken={trans_token}")
     except Exception:
         db.session.rollback()

@@ -872,8 +872,12 @@ def checkout_success():
         return redirect(f"{site_url()}/shop/payment/error?error=Missing+token")
     try:
         order = EcoOrder.query.filter_by(dpo_trans_token=trans_token).first()
-        if order:
-            _confirm_order_paid(order.id)
+        # URL publique : la commande n'est payée (stock décrémenté) que si DPO
+        # le confirme ; sinon la page de retour continue via /checkout/verify.
+        if order and order.status != "paid":
+            verification = DPOPayment().verify_payment(trans_token)
+            if verification.get("success") and verification.get("status") == "verified":
+                _confirm_order_paid(order.id)
         return redirect(f"{site_url()}/shop/payment/success?TransactionToken={trans_token}")
     except Exception:
         db.session.rollback()

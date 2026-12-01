@@ -16,9 +16,11 @@ Méthode (calibration par parcelle, pas de coefficients importés) :
      régression, bornée à la plage observée de l'indice sur la parcelle.
      La ligne est marquée sar_filled = [indices comblés].
 
-Un indice n'est comblé que si la régression est exploitable
-(≥ MIN_PAIRS mois communs et R² ≥ MIN_R2) ; sinon le mois reste vide, comme
-avant. Références : Filgueiras et al. (2019), « Crop NDVI monitoring based on
+Quand la régression n'est pas exploitable (< MIN_PAIRS mois communs ou
+R² < MIN_R2), repli « ratio » : indice = k·RVI, k = moyenne(indice) /
+moyenne(RVI) sur les mois communs (≥ 1). Le mois n'est laissé vide que si la
+parcelle n'a aucun mois Sentinel-2 en commun avec Sentinel-1 (rien pour
+calibrer). Références : Filgueiras et al. (2019), « Crop NDVI monitoring based on
 Sentinel 1 », Remote Sensing ; RVI double polarisation adapté de Kim & van Zyl (2009).
 """
 
@@ -104,29 +106,40 @@ def fill_with_sar(rows, s1_by_month, indices):
     for idx in indices:
         pairs = [(s1_by_month[m], float(r[idx])) for m, r in by_month.items()
                  if r.get(idx) is not None and m in s1_by_month]
-        if len(pairs) < MIN_PAIRS:
+        if not pairs:
             continue
-        fit = _fit(pairs)
-        if not fit or fit[1] < MIN_R2:
-            continue
-        coefs, r2 = fit
-        lo = min(v for _, v in pairs)
-        hi = max(v for _, v in pairs)
-        models[idx] = {'r2': round(r2, 3), 'n': len(pairs),
-                       'coefs': [round(float(c), 5) for c in coefs]}
+        fit = _fit(pairs) if len(pairs) >= MIN_PAIRS else None
+        if fit and fit[1] >= MIN_R2:
+            coefs, r2 = fit
+            # Bornée à la plage observée de l'indice sur la parcelle
+            lo = min(v for _, v in pairs)
+            hi = max(v for _, v in pairs)
+            models[idx] = {'method': 'regression', 'r2': round(r2, 3), 'n': len(pairs),
+                           'coefs': [round(float(c), 5) for c in coefs]}
+            predict = lambda s1, c=coefs: float(c[0] + c[1] * s1['rvi'] + c[2] * s1['vh_db'])
+        else:
+            # Repli : trop peu de mois communs (ou régression faible) — indice
+            # proportionnel au RVI, calé sur la moyenne des mois communs.
+            mean_rvi = sum(s['rvi'] for s, _ in pairs) / len(pairs)
+            if mean_rvi <= 0:
+                continue
+            k = sum(v for _, v in pairs) / len(pairs) / mean_rvi
+            lo, hi = -1.0, 1.0
+            models[idx] = {'method': 'ratio', 'n': len(pairs), 'k': round(k, 5),
+                           'r2': round(fit[1], 3) if fit else None}
+            predict = lambda s1, k=k: k * s1['rvi']
         for month, row in by_month.items():
             if row.get(idx) is not None or month not in s1_by_month:
                 continue
-            s1 = s1_by_month[month]
-            val = float(coefs[0] + coefs[1] * s1['rvi'] + coefs[2] * s1['vh_db'])
-            val = round(max(lo, min(hi, val)), 4)
+            val = round(max(lo, min(hi, predict(s1_by_month[month]))), 4)
             row[idx] = val
             row[f'{idx}_raw'] = val
             row.setdefault('sar_filled', []).append(idx)
             filled_months.add(month)
 
     info = {
-        'source':        'Sentinel-1 GRD (VV/VH) regression on cloud-free Sentinel-2 months',
+        'source':        'Sentinel-1 GRD (VV/VH) calibrated on cloud-free Sentinel-2 months '
+                         '(regression, or RVI ratio when too few months)',
         'filled_months': sorted(filled_months),
         'models':        models,
     }

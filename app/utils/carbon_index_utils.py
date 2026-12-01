@@ -293,6 +293,7 @@ def _monthly_flux(series, gross_growth_co2e=None):
     sinon le mois est omis.
     """
     by_month = {r['date'][:7]: r['_stock']['co2e_mg'] for r in series if r['date']}
+    sar_months = {r['date'][:7] for r in series if r['date'] and r.get('sar_filled')}
     if not by_month:
         return []
     known = sorted(by_month)
@@ -340,6 +341,8 @@ def _monthly_flux(series, gross_growth_co2e=None):
             'net_co2e':       round(emi - rem, 4),
             'stock_c':        round(cur_stock / CO2_C_RATIO, 4),
             'interpolated':   cur_interp or prev_interp,
+            # Lecture du mois (ou du même mois l'an dernier) issue de Sentinel-1
+            'sar_filled':     month in sar_months or prev in sar_months,
             '_delta': d, '_emissions': emi, '_removals': rem,
         })
     return out

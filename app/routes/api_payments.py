@@ -504,10 +504,17 @@ def dpo_payment_success():
     try:
         payment = PaidFeatureAccess.query.filter_by(dpo_trans_token=trans_token).first()
 
+        # Cette URL est publique : n'importe qui peut l'appeler avec un token.
+        # L'accès ne s'ouvre que si DPO confirme le paiement (verifyToken) ;
+        # sinon la page /payment/success continue de vérifier via /dpo/verify.
         if payment and payment.payment_status != "success":
-            payment.payment_status = "success"
-            payment.verified_at = datetime.utcnow()
-            db.session.commit()
+            verification = DPOPayment().verify_payment(trans_token)
+            if verification.get("success") and verification.get("status") == "verified":
+                payment.payment_status = "success"
+                payment.verified_at = datetime.utcnow()
+                db.session.commit()
+            else:
+                logger.info("[DPO] Return for %s not confirmed yet: %s", trans_token, verification.get("status"))
 
         return redirect(f"{frontend_url}/payment/success?TransactionToken={trans_token}")
 
