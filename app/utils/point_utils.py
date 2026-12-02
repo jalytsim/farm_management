@@ -78,6 +78,56 @@ def delete_point_by_owner(owner_id):
         return f"No points found for owner_id {owner_id}"
 
 
+def replace_polygon(owner_type, owner_id, coordinates, user):
+    """Remplace tout le contour d'une entité en une seule transaction.
+
+    coordinates : liste [[lng, lat], ...] (au moins 3 sommets distincts ; le point de
+    fermeture est ajouté s'il manque, comme le fait l'éditeur de carte).
+    Le créateur d'origine est conservé pour que l'entité reste visible de son propriétaire.
+    """
+    models = {'forest': (Forest, Forest.id), 'farmer': (Farm, Farm.farm_id), 'tree': (Tree, Tree.id)}
+    if owner_type not in models:
+        raise ValueError(f'Invalid owner type: {owner_type}')
+    model, key = models[owner_type]
+    if not db.session.query(model).filter(key == owner_id).first():
+        raise ValueError(f'{owner_type} {owner_id} does not exist.')
+
+    ring = []
+    for c in coordinates or []:
+        try:
+            lng, lat = float(c[0]), float(c[1])
+        except (TypeError, ValueError, IndexError):
+            raise ValueError(f'Invalid coordinate: {c}')
+        if not (-180 <= lng <= 180 and -90 <= lat <= 90):
+            raise ValueError(f'Coordinate out of range: {c}')
+        ring.append([lng, lat])
+    if len(ring) >= 2 and ring[0] == ring[-1]:
+        ring = ring[:-1]
+    if len({(lng, lat) for lng, lat in ring}) < 3:
+        raise ValueError('A polygon needs at least 3 distinct vertices.')
+    ring.append(list(ring[0]))
+
+    owner_id = str(owner_id)
+    old = Point.query.filter_by(owner_type=owner_type, owner_id=owner_id)
+    first = old.order_by(Point.id).first()
+    created_by = first.created_by if first and first.created_by else user.id
+    district_id = first.district_id if first else None
+    now = datetime.utcnow()
+    try:
+        old.delete(synchronize_session=False)
+        db.session.add_all([
+            Point(longitude=lng, latitude=lat, owner_type=owner_type, owner_id=owner_id,
+                  district_id=district_id, created_by=created_by, modified_by=user.id,
+                  date_created=now, date_updated=now)
+            for lng, lat in ring
+        ])
+        db.session.commit()
+    except Exception:
+        db.session.rollback()
+        raise
+    return len(ring)
+
+
 def get_all_points():
     return Point.query.all()
 

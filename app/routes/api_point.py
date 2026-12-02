@@ -6,7 +6,7 @@ from flask_jwt_extended import get_jwt_identity, jwt_required
 from flask_login import current_user
 from sqlalchemy import func
 from app.models import Point, User
-from app.utils.point_utils import create_point, delete_point, delete_point_by_owner, update_point, get_point_by_id
+from app.utils.point_utils import create_point, delete_point, delete_point_by_owner, update_point, get_point_by_id, replace_polygon
 from app import db
 from app.utils import map_cache
 
@@ -156,6 +156,19 @@ def update_point_route(point_id):
         return jsonify({'message': 'Point updated successfully.'}), 200
     except ValueError as e:
         return jsonify({'error': str(e)}), 400
+
+@bp.route('/polygon/<owner_type>/<owner_id>', methods=['PUT'])
+@jwt_required()
+def replace_polygon_route(owner_type, owner_id):
+    """Remplace tout le contour en une requête : {coordinates: [[lng, lat], ...]}."""
+    user = User.query.get(get_jwt_identity()['id'])
+    data = request.get_json(silent=True) or {}
+    try:
+        saved = replace_polygon(owner_type, owner_id, data.get('coordinates'), user)
+    except ValueError as e:
+        return jsonify({'error': str(e)}), 400
+    return jsonify({'message': f'Boundary saved ({saved - 1} vertices).', 'points': saved}), 200
+
 
 def _gzip_json_response(blob):
     """blob = JSON déjà compressé gzip ; décompressé seulement si le client ne gère pas gzip."""
