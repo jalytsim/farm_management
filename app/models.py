@@ -1937,7 +1937,7 @@ class BidderSanction(db.Model):
 
 MEMBERSHIP_DOC_TYPES = {
     'certificate_of_incorporation': 'Certificate of incorporation / registration',
-    'id_document':                  'ID of the authorised representative',
+    'id_document':                  'ID document (passport or national ID card)',
     'tax_certificate':              'Tax registration certificate',
     'board_resolution':             'Board resolution appointing the representative',
     'warehouse_licence':            'Warehouse operating licence',
