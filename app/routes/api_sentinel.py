@@ -22,6 +22,81 @@ def _get_user():
     return User.query.get(uid)
 
 
+def _classification_target(entity_type, entity_id=None, body=None):
+    """Polygone et surface (km²) à classer : (geometry, area_km2, None) ou (None, None, réponse d'erreur)."""
+    from app.models import Point, Farm, Forest
+    from app.utils.sentinel_utils import (
+        _build_geometry, _compute_area_ha_from_points, _extract_polygon_coords, _compute_area_ha_from_coords,
+    )
+
+    if entity_type == 'guest':
+        from app.utils.feature_payment_utils import has_guest_access
+        phone, geojson = body.get('phone'), body.get('geojson')
+        if not phone or not geojson:
+            return None, None, (jsonify({'error': 'phone and geojson are required'}), 400)
+        try:
+            if not has_guest_access(phone, 'reportndviguest'):
+                return None, None, (jsonify({'error': 'No active paid access for this phone number'}), 403)
+        except Exception as e:
+            return None, None, (jsonify({'error': f'Access check failed: {str(e)}'}), 500)
+        coords = _extract_polygon_coords(geojson)
+        if not coords:
+            return None, None, (jsonify({'error': 'Invalid or missing polygon geometry'}), 400)
+        ring = list(coords)
+        if ring[0] != ring[-1]:
+            ring.append(ring[0])
+        return {'type': 'Polygon', 'coordinates': [ring]}, _compute_area_ha_from_coords(coords)[0] / 100.0, None
+
+    if entity_type == 'farm':
+        entity = Farm.query.filter_by(farm_id=entity_id).first()
+        owner_type, geolocation = 'farmer', getattr(entity, 'geolocation', None)
+    else:
+        entity = Forest.query.get(entity_id)
+        owner_type, geolocation = 'forest', None
+    if not entity:
+        return None, None, (jsonify({'error': f'{entity_type.capitalize()} not found'}), 404)
+
+    points = Point.query.filter_by(owner_type=owner_type, owner_id=str(entity_id)).order_by(Point.id).all()
+    geometry = _build_geometry(points, geolocation)
+    if not geometry:
+        return None, None, (jsonify({'error': 'No geometry available'}), 400)
+    return geometry, _compute_area_ha_from_points(points)[0] / 100.0, None
+
+
+def _classification_response(index_name, entity_type, entity_id=None):
+    """Réponse commune des routes de classification (ferme, forêt, invité).
+    year (query ?year= ou corps JSON) : carte de la même saison cette année-là, sinon le dernier mois."""
+    import logging
+    from app.utils.sentinel_utils import CLASSIFICATION_THRESHOLDS, classification_years, get_classification
+
+    if index_name not in CLASSIFICATION_THRESHOLDS:
+        return jsonify({'error': f'Index "{index_name}" is not supported'}), 400
+
+    body = request.get_json(silent=True) or {} if request.method == 'POST' else {}
+    raw_year = body.get('year') if entity_type == 'guest' else request.args.get('year')
+    year = None
+    if raw_year not in (None, ''):
+        try:
+            year = int(raw_year)
+        except (TypeError, ValueError):
+            year = -1
+        if year not in classification_years():
+            return jsonify({'error': f'year must be one of {classification_years()}'}), 400
+
+    geometry, area_km2, error = _classification_target(entity_type, entity_id, body)
+    if error:
+        return error
+
+    try:
+        result = get_classification(geometry, index_name, area_km2, year=year,
+                                    size=800 if entity_type == 'guest' else 1024)
+    except Exception as e:
+        logging.getLogger(__name__).error(f'[classification] {entity_type} {entity_id} {index_name} {year}: {e}')
+        return jsonify({'error': f'Classification failed: {str(e)}'}), 500
+    result['years'] = classification_years()
+    return jsonify(result), 200
+
+
 def _attach_agb_trend(result, property_type, entity_id=None, crop_name=None, area_ha=None):
     """Ajoute result['agb_trend'] : AGB (t/ha) calculé depuis l'historique 5 ans
     et la prévision des indices. Ne fait jamais échouer la route."""
@@ -79,68 +154,8 @@ def farm_sat_index(farm_id):
 
 @sentinel_bp.route('/guest/classification/<string:index_name>', methods=['POST'])
 def guest_classification_image(index_name):
-    """Version guest de la classification : géométrie fournie directement (POST body),
-    pas de lookup Farm/Point en DB. Même format de réponse que la route account."""
-    from app.utils.sentinel_utils import (
-        _extract_polygon_coords, _compute_class_areas, CLASSIFICATION_THRESHOLDS,
-        _compute_area_ha_from_coords
-    )
-    from app.utils.feature_payment_utils import has_guest_access
-    from datetime import datetime
-    from dateutil.relativedelta import relativedelta
-    import base64
-    import logging
-    logger = logging.getLogger(__name__)
-
-    if index_name not in CLASSIFICATION_THRESHOLDS:
-        return jsonify({'error': f'Index "{index_name}" is not supported'}), 400
-
-    data    = request.get_json(silent=True) or {}
-    phone   = data.get('phone')
-    geojson = data.get('geojson')
-
-    if not phone or not geojson:
-        return jsonify({'error': 'phone and geojson are required'}), 400
-
-    try:
-        if not has_guest_access(phone, 'reportndviguest'):
-            return jsonify({'error': 'No active paid access for this phone number'}), 403
-    except Exception as e:
-        return jsonify({'error': f'Access check failed: {str(e)}'}), 500
-
-    coords = _extract_polygon_coords(geojson)
-    if not coords:
-        return jsonify({'error': 'Invalid or missing polygon geometry'}), 400
-
-    ring = list(coords)
-    if ring[0] != ring[-1]:
-        ring.append(ring[0])
-    geometry = {'type': 'Polygon', 'coordinates': [ring]}
-
-    now = datetime.utcnow()
-    date_to = now.strftime('%Y-%m-%dT23:59:59Z')
-    date_from = (now - relativedelta(months=1)).strftime('%Y-%m-%dT00:00:00Z')
-
-    try:
-        area_ha, _ = _compute_area_ha_from_coords(coords)
-        # points=None : _compute_class_areas ne calcule pas la surface elle-même dans ce cas
-        class_areas, png_bytes = _compute_class_areas(
-            geometry, date_from, date_to, index_name,
-            points=None, width=800, height=800
-        )
-        poly_area_km2 = area_ha / 100.0
-        for c in class_areas:
-            c['area_km2'] = round((c['pct'] / 100.0) * poly_area_km2, 4)
-    except Exception as e:
-        logger.error(f'[guest_classification] {index_name} failed: {e}')
-        return jsonify({'error': f'Classification failed: {str(e)}'}), 500
-
-    return jsonify({
-        'index':        index_name,
-        'classes':      class_areas,
-        'image_base64': base64.b64encode(png_bytes).decode('utf-8'),
-        'period':       {'from': date_from[:10], 'to': date_to[:10]},
-    }), 200 
+    """Version guest : géométrie et téléphone dans le corps (POST), même réponse que les routes account."""
+    return _classification_response(index_name, 'guest')
 
 @sentinel_bp.route('/forest/<int:forest_id>/sat-index', methods=['GET'])
 @jwt_required()
@@ -222,84 +237,17 @@ def farm_sat_index_pdf(farm_id):
 @sentinel_bp.route('/farm/<string:farm_id>/classification/<string:index_name>', methods=['GET'])
 @jwt_required()
 def farm_classification_image(farm_id, index_name):
-    """Retourne l'image classifiée PNG + les surfaces par classe en JSON."""
-    from app.utils.sentinel_utils import (
-        _build_geometry, _compute_class_areas, CLASSIFICATION_THRESHOLDS
-    )
-    from app.models import Point, Farm
-    from datetime import datetime
-    from dateutil.relativedelta import relativedelta
-    import base64, io
-
-    if index_name not in CLASSIFICATION_THRESHOLDS:
-        return jsonify({'error': f'Index "{index_name}" is not supported'}), 400
-
-    entity = Farm.query.filter_by(farm_id=farm_id).first()
-    if not entity:
-        return jsonify({'error': 'Farm not found'}), 404
-
-    points = Point.query.filter_by(owner_type='farmer', owner_id=str(farm_id)).order_by(Point.id).all()
-    geometry = _build_geometry(points, entity.geolocation)
-    if not geometry:
-        return jsonify({'error': 'No geometry available'}), 400
-
-    now = datetime.utcnow()
-    date_to = now.strftime('%Y-%m-%dT23:59:59Z')
-    date_from = (now - relativedelta(months=1)).strftime('%Y-%m-%dT00:00:00Z')
-
-    try:
-        class_areas, png_bytes = _compute_class_areas(geometry, date_from, date_to, index_name, points=points)
-    except Exception as e:
-        return jsonify({'error': f'Classification failed: {str(e)}'}), 500
-
-    return jsonify({
-        'index':        index_name,
-        'classes':      class_areas,
-        'image_base64': base64.b64encode(png_bytes).decode('utf-8'),
-        'period':       {'from': date_from[:10], 'to': date_to[:10]},
-    }), 200
+    """Image classée PNG + surfaces par classe. ?year=YYYY : même saison de cette année-là."""
+    return _classification_response(index_name, 'farm', farm_id)
 
 
 @sentinel_bp.route('/forest/<int:forest_id>/classification/<string:index_name>', methods=['GET'])
 @jwt_required()
 def forest_classification_image(forest_id, index_name):
-    """Retourne l'image classifiée PNG + les surfaces par classe en JSON (forêt)."""
-    from app.utils.sentinel_utils import (
-        _build_geometry, _compute_class_areas, CLASSIFICATION_THRESHOLDS
-    )
-    from app.models import Point, Forest
-    from datetime import datetime
-    from dateutil.relativedelta import relativedelta
-    import base64, io
+    """Image classée PNG + surfaces par classe (forêt). ?year=YYYY comme pour une ferme."""
+    return _classification_response(index_name, 'forest', forest_id)
 
-    if index_name not in CLASSIFICATION_THRESHOLDS:
-        return jsonify({'error': f'Index "{index_name}" is not supported'}), 400
 
-    entity = Forest.query.get(forest_id)
-    if not entity:
-        return jsonify({'error': 'Forest not found'}), 404
-
-    points = Point.query.filter_by(owner_type='forest', owner_id=str(forest_id)).order_by(Point.id).all()
-    geometry = _build_geometry(points, None)
-    if not geometry:
-        return jsonify({'error': 'No geometry available'}), 400
-
-    now = datetime.utcnow()
-    date_to = now.strftime('%Y-%m-%dT23:59:59Z')
-    date_from = (now - relativedelta(months=1)).strftime('%Y-%m-%dT00:00:00Z')
-
-    try:
-        class_areas, png_bytes = _compute_class_areas(geometry, date_from, date_to, index_name, points=points)
-    except Exception as e:
-        return jsonify({'error': f'Classification failed: {str(e)}'}), 500
-
-    return jsonify({
-        'index':        index_name,
-        'classes':      class_areas,
-        'image_base64': base64.b64encode(png_bytes).decode('utf-8'),
-        'period':       {'from': date_from[:10], 'to': date_to[:10]},
-    }), 200
-    
 @sentinel_bp.route('/farm/<string:farm_id>/weekly-trend', methods=['GET'])   # <-- LIGNE À AJOUTER
 @jwt_required()
 def farm_weekly_trend(farm_id):

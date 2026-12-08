@@ -138,3 +138,6 @@ migrations/
 *.pyo
 
 media/
+
+# Cartes de classification par année (cache disque, recréé à la demande)
+output/classification_cache/

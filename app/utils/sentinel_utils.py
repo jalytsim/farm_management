@@ -1428,18 +1428,24 @@ def _call_process_image(geometry, date_from, date_to, index_name, width=1024, he
     resp.raise_for_status()
     return resp.content
 
-def _compute_class_areas(geometry, date_from, date_to, index_name, points=None, width=1024, height=1024):
+def _compute_class_areas(geometry, date_from, date_to, index_name, points=None, width=1024, height=1024,
+                         area_km2=None, png_bytes=None):
+    """Surfaces par classe. area_km2 prime sur points ; png_bytes évite l'appel
+    Sentinel Hub quand l'image est déjà connue (cache)."""
     from PIL import Image
     import io
     import numpy as np
 
-    png_bytes = _call_process_image(geometry, date_from, date_to, index_name, width, height)
+    if png_bytes is None:
+        png_bytes = _call_process_image(geometry, date_from, date_to, index_name, width, height)
     img = Image.open(io.BytesIO(png_bytes)).convert('RGBA')
     arr = np.array(img)
 
     thresholds = CLASSIFICATION_THRESHOLDS[index_name]
 
-    if points:
+    if area_km2 is not None:
+        poly_area_km2 = area_km2
+    elif points:
         area_ha, _ = _compute_area_ha_from_points(points)
         poly_area_km2 = area_ha / 100.0
     else:
@@ -1467,6 +1473,82 @@ def _compute_class_areas(geometry, date_from, date_to, index_name, points=None, 
         })
 
     return results, png_bytes
+
+# ── Classification : carte du dernier mois, ou d'une année pour suivre l'évolution ──
+
+CLASSIFICATION_HISTORY_YEARS = 5     # années proposées : l'année en cours et les 4 précédentes
+CLASSIFICATION_SEASON_MONTHS = 3     # même saison chaque année, pour que les cartes se comparent
+CLASSIFICATION_CACHE_DIR = os.path.join(
+    os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+    'output', 'classification_cache')
+
+
+def classification_years(now=None):
+    """Années disponibles pour l'évolution, de la plus ancienne à la plus récente."""
+    year = (now or datetime.utcnow()).year
+    return list(range(year - CLASSIFICATION_HISTORY_YEARS + 1, year + 1))
+
+
+def classification_window(year=None, now=None):
+    """Fenêtre (date_from, date_to) d'une carte de classification.
+
+    Sans année : le dernier mois (carte « actuelle »).
+    Avec une année : les CLASSIFICATION_SEASON_MONTHS derniers mois calendaires complets,
+    pris dans cette année-là — la même saison chaque année, donc des cartes comparables.
+    Ces fenêtres sont dans le passé : leur image ne change plus et se met en cache.
+    """
+    now = now or datetime.utcnow()
+    if year is None:
+        return (now - relativedelta(months=1)).strftime('%Y-%m-%dT00:00:00Z'), now.strftime('%Y-%m-%dT23:59:59Z')
+    month_start = now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+    end = month_start - relativedelta(years=now.year - year) - relativedelta(days=1)
+    start = (end.replace(day=1) - relativedelta(months=CLASSIFICATION_SEASON_MONTHS - 1))
+    return start.strftime('%Y-%m-%dT00:00:00Z'), end.strftime('%Y-%m-%dT23:59:59Z')
+
+
+def get_classification(geometry, index_name, area_km2, year=None, size=1024, now=None):
+    """Carte classée + surfaces par classe : réponse commune des routes ferme, forêt et invité.
+
+    Les cartes d'une année (fenêtre passée) sont gardées sur disque, par polygone,
+    indice, fenêtre et taille : un second affichage ne rappelle pas Sentinel Hub.
+    """
+    import base64, hashlib, json
+
+    date_from, date_to = classification_window(year, now)
+    cache_file = None
+    png_bytes = None
+    if year is not None:
+        geo_hash = hashlib.sha1(json.dumps(geometry, sort_keys=True, default=float).encode()).hexdigest()[:16]  # Point : Decimal
+        cache_file = os.path.join(CLASSIFICATION_CACHE_DIR,
+                                  f'{geo_hash}_{index_name}_{date_from[:10]}_{date_to[:10]}_{size}.png')
+        if os.path.exists(cache_file):
+            with open(cache_file, 'rb') as f:
+                png_bytes = f.read()
+
+    from_cache = png_bytes is not None
+    classes, png_bytes = _compute_class_areas(
+        geometry, date_from, date_to, index_name,
+        width=size, height=size, area_km2=area_km2, png_bytes=png_bytes)
+
+    if cache_file and not from_cache:
+        try:
+            os.makedirs(CLASSIFICATION_CACHE_DIR, exist_ok=True)
+            with open(cache_file, 'wb') as f:
+                f.write(png_bytes)
+        except OSError as e:
+            logger.warning(f'[Classification cache] write failed: {e}')
+
+    return {
+        'index':        index_name,
+        'year':         year,
+        'classes':      classes,
+        # Aucun pixel exploitable (nuages sur toute la saison) : la carte est vide
+        'no_data':      not any(c['pct'] for c in classes),
+        'image_base64': base64.b64encode(png_bytes).decode('utf-8'),
+        'period':       {'from': date_from[:10], 'to': date_to[:10]},
+        'from_cache':   from_cache,
+    }
+
 
 def _build_history_rows(historical, indices):
     """
