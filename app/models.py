@@ -35,14 +35,16 @@ SALE_MODES = ('unit', 'weight', 'lot')
 #   'deposit'  : caution remboursable à payer d'abord
 #   'approval' : validation manuelle par un admin
 ACCESS_MODES = ('open', 'deposit', 'approval')
-BUYER_TYPES = ('roaster', 'trader', 'importer', 'retailer', 'cooperative', 'other')
+BUYER_TYPES = ('roaster', 'trader', 'importer', 'retailer', 'cafe', 'cooperative', 'individual', 'other')
  
 BUYER_TYPE_LABELS = {
     'roaster': 'Roaster',
     'trader': 'Trader',
     'importer': 'Importer',
     'retailer': 'Retailer',
+    'cafe': 'Café, restaurant or hotel',
     'cooperative': 'Cooperative',
+    'individual': 'Individual buyer',
     'other': 'Other',
 }
 
@@ -1948,46 +1950,92 @@ MEMBERSHIP_DOC_TYPES = {
 
 # required : sans eux, la candidature ne peut pas être soumise.
 # optional : proposés dans le formulaire, jamais bloquants.
+# Nkusu buyers (boss, 2026-12-08): a buyer applies ONCE (profile + ID, plus the
+# company registration for a business), an admin verifies, then the buyer
+# registers for any auction in one click. Individuals are welcome.
+# The 2tume exchange categories below are kept HIDDEN ('hidden': True) so that a
+# member created before keeps working; they are no longer offered.
+# Changing this dict is enough: no table change, the front reads
+# /api/membership/categories.
 MEMBERSHIP_CATEGORIES = {
+    'individual': {
+        'label': 'Individual buyer',
+        'description': 'Coffee lovers and private buyers who want to bid on rare lots in their own name.',
+        'entity_types': ('individual',),
+        'required_docs': ('id_document',),
+        'required_docs_company': (),
+        'optional_docs': (),
+        'buyer_type': 'individual',
+    },
+    'roaster': {
+        'label': 'Coffee roaster',
+        'description': 'Roasteries, from micro-roasters to industrial roasters, buying green coffee by the lot.',
+        'entity_types': ('company', 'individual'),
+        'required_docs': ('id_document',),
+        'required_docs_company': ('certificate_of_incorporation',),
+        'optional_docs': ('tax_certificate', 'business_licence'),
+        'buyer_type': 'roaster',
+    },
+    'importer': {
+        'label': 'Importer or distributor',
+        'description': 'Green coffee and cocoa importers, traders and distributors buying for resale.',
+        'entity_types': ('company',),
+        'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (),
+        'optional_docs': ('tax_certificate', 'business_licence', 'board_resolution'),
+        'buyer_type': 'importer',
+    },
+    'cafe': {
+        'label': 'Café, restaurant or hotel',
+        'description': 'Cafés, restaurants, hotels and offices serving traceable coffee.',
+        'entity_types': ('company',),
+        'required_docs': ('id_document',),
+        'required_docs_company': ('certificate_of_incorporation',),
+        'optional_docs': ('business_licence',),
+        'buyer_type': 'cafe',
+    },
+    'retailer': {
+        'label': 'Retailer or grocery',
+        'description': 'Shops, delis and online stores selling coffee and cocoa to consumers.',
+        'entity_types': ('company',),
+        'required_docs': ('id_document',),
+        'required_docs_company': ('certificate_of_incorporation',),
+        'optional_docs': ('business_licence', 'tax_certificate'),
+        'buyer_type': 'retailer',
+    },
     'trader': {
-        'label': 'Buyer / Trader',
-        'description': 'Companies and individuals who buy or sell lots on the exchange, at a fixed price or at auction.',
+        'label': 'Other business',
+        'description': 'Any other business buying lots at a fixed price or at auction.',
         'entity_types': ('company', 'individual'),
         'required_docs': ('id_document',),
         'required_docs_company': ('certificate_of_incorporation',),
         'optional_docs': ('tax_certificate', 'business_licence', 'board_resolution'),
+        'buyer_type': 'trader',
     },
+    # ── 2tume exchange categories: hidden, kept for existing members only ──
     'cooperative': {
-        'label': 'Cooperative / Farmer group',
-        'description': 'Cooperatives, SACCOs and farmer groups that deposit their members’ harvest in certified warehouses.',
-        'entity_types': ('company',),
-        'required_docs': ('certificate_of_incorporation', 'id_document'),
-        'required_docs_company': (),
-        'optional_docs': ('member_list', 'tax_certificate'),
+        'label': 'Cooperative / Farmer group', 'hidden': True,
+        'description': 'Cooperatives, SACCOs and farmer groups.',
+        'entity_types': ('company',), 'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (), 'optional_docs': ('member_list', 'tax_certificate'), 'buyer_type': 'cooperative',
     },
     'warehouse_operator': {
-        'label': 'Warehouse operator',
-        'description': 'Operators who store, weigh and grade lots and issue warehouse receipts on the exchange.',
-        'entity_types': ('company',),
-        'required_docs': ('certificate_of_incorporation', 'warehouse_licence', 'insurance_certificate', 'id_document'),
-        'required_docs_company': (),
-        'optional_docs': ('financial_statement',),
+        'label': 'Warehouse operator', 'hidden': True,
+        'description': 'Warehouse operators.',
+        'entity_types': ('company',), 'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (), 'optional_docs': (), 'buyer_type': 'other',
     },
     'service_provider': {
-        'label': 'Agri service provider',
-        'description': 'Input suppliers, aggregators and extension providers working with networks of farmers.',
-        'entity_types': ('company',),
-        'required_docs': ('certificate_of_incorporation', 'id_document'),
-        'required_docs_company': (),
-        'optional_docs': ('business_licence', 'tax_certificate'),
+        'label': 'Agri service provider', 'hidden': True,
+        'description': 'Agri service providers.',
+        'entity_types': ('company',), 'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (), 'optional_docs': (), 'buyer_type': 'other',
     },
     'financier': {
-        'label': 'Financier / Lender',
-        'description': 'Banks, microfinance institutions and lenders who finance lots against warehouse receipts.',
-        'entity_types': ('company',),
-        'required_docs': ('certificate_of_incorporation', 'business_licence', 'id_document'),
-        'required_docs_company': (),
-        'optional_docs': ('financial_statement', 'board_resolution'),
+        'label': 'Financier / Lender', 'hidden': True,
+        'description': 'Banks and lenders.',
+        'entity_types': ('company',), 'required_docs': ('certificate_of_incorporation', 'id_document'),
+        'required_docs_company': (), 'optional_docs': (), 'buyer_type': 'other',
     },
 }
 

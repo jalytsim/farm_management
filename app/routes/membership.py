@@ -1,6 +1,6 @@
 # app/routes/membership.py
 # =============================================================================
-#  Adhésion à la bourse (2tume Membership)
+#  Nkusu buyers: one verified profile for every auction (was 2tume Membership)
 #
 #  Public
 #    GET  /api/membership/categories            catégories, documents exigés
@@ -151,6 +151,8 @@ def _next_member_number(m):
 def categories():
     out = []
     for key, conf in MEMBERSHIP_CATEGORIES.items():
+        if conf.get('hidden'):
+            continue          # old 2tume exchange categories, not offered any more
         docs = list(conf.get('required_docs', ()))
         company_docs = [d for d in conf.get('required_docs_company', ()) if d not in docs]
         out.append({
@@ -201,7 +203,7 @@ def save_my_membership():
 
     if not m:
         category = _clean(data.get('category'))
-        if category not in MEMBERSHIP_CATEGORIES:
+        if category not in MEMBERSHIP_CATEGORIES or MEMBERSHIP_CATEGORIES[category].get('hidden'):
             return jsonify({'msg': 'Please choose a membership category'}), 400
         m = Membership(user_id=uid, category=category, status='draft')
         user = User.query.get(uid)
@@ -215,7 +217,8 @@ def save_my_membership():
     if m.status == 'approved':
         _apply_fields(m, data, EDITABLE_WHEN_APPROVED)
     else:
-        if 'category' in data and data.get('category') in MEMBERSHIP_CATEGORIES:
+        if 'category' in data and data.get('category') in MEMBERSHIP_CATEGORIES \
+                and not MEMBERSHIP_CATEGORIES[data.get('category')].get('hidden'):
             m.category = data.get('category')
         entity = _clean(data.get('entity_type')) if 'entity_type' in data else m.entity_type
         allowed = MEMBERSHIP_CATEGORIES[m.category].get('entity_types', ('company',))

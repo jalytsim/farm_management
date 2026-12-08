@@ -23,7 +23,7 @@ from flask_jwt_extended import jwt_required
 from app import db
 from app.models import (
     Auction, AuctionLot, Bid, AutoBid, AuctionRegistration, BidderSanction,
-    EcoProduct, EcoOrder, EcoOrderItem, ACCESS_MODES, BUYER_TYPES, Membership,
+    EcoProduct, EcoOrder, EcoOrderItem, ACCESS_MODES, BUYER_TYPES, Membership, MEMBERSHIP_CATEGORIES,
 )
 from app.utils.dpo_payment import DPOPayment
 from app.utils.decorators import admin_required, current_user_id
@@ -45,6 +45,14 @@ REQUIRED_PROFILE_FIELDS = {
     'contact_name': 'Contact name',
     'contact_phone': 'Contact phone',
     'contact_email': 'Contact email',
+}
+# An individual buyer has no company: their own name, country and contact are enough.
+INDIVIDUAL_PROFILE_FIELDS = {
+    'country_of_incorporation': 'Country',
+    'buyer_type': 'Buyer type',
+    'contact_name': 'Full name',
+    'contact_phone': 'Phone',
+    'contact_email': 'Email',
 }
 
 
@@ -282,7 +290,9 @@ def register_bidder(id):
             if not str(data.get(field) or '').strip() and getattr(member, field):
                 data[field] = getattr(member, field)
         if not data.get('buyer_type'):
-            data['buyer_type'] = 'cooperative' if member.category == 'cooperative' else 'trader'
+            conf = MEMBERSHIP_CATEGORIES.get(member.category) or {}
+            data['buyer_type'] = ('individual' if member.entity_type == 'individual'
+                                  else conf.get('buyer_type') or 'trader')
  
     if BidderSanction.is_blocked(uid):
         return jsonify({"msg": "Your account is not eligible to register for auctions"}), 403
@@ -292,7 +302,10 @@ def register_bidder(id):
     # ── Validation du profil ─────────────────────────────────────────────────
     # On renvoie la LISTE des champs manquants, pas un message générique : le
     # front l'affiche telle quelle et l'acheteur sait quoi corriger.
-    missing = [label for field, label in REQUIRED_PROFILE_FIELDS.items()
+    is_individual = (str(data.get('buyer_type') or '').strip() == 'individual'
+                     or (trusted_member and member.entity_type == 'individual'))
+    required = INDIVIDUAL_PROFILE_FIELDS if is_individual else REQUIRED_PROFILE_FIELDS
+    missing = [label for field, label in required.items()
                if not str(data.get(field) or '').strip()]
     if missing:
         return jsonify({
