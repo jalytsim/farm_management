@@ -1,3 +1,4 @@
+from app.utils.decorators import action_not_denied
 from flask import Blueprint, jsonify, request
 from flask_jwt_extended import jwt_required, get_jwt_identity
 from sqlalchemy import func
@@ -45,7 +46,7 @@ def index():
 
 # ── CREATE farmer group ───────────────────────────────────────
 @bp.route('/create', methods=['POST'])
-@jwt_required()
+@action_not_denied('farmergroup.create')
 def create_fg():
     identity = get_jwt_identity()
     user_id  = identity['id']
@@ -68,7 +69,7 @@ def create_fg():
 
 # ── EDIT farmer group ─────────────────────────────────────────
 @bp.route('/<int:fg_id>', methods=['PUT'])
-@jwt_required()
+@action_not_denied('farmergroup.edit')
 def edit_fg(fg_id):
     identity     = get_jwt_identity()
     user_id      = identity['id']
@@ -93,7 +94,7 @@ def edit_fg(fg_id):
 
 # ── DELETE farmer group ───────────────────────────────────────
 @bp.route('/<int:fg_id>', methods=['DELETE'])
-@jwt_required()
+@action_not_denied('farmergroup.delete')
 def delete_fg(fg_id):
     identity     = get_jwt_identity()
     user_id      = identity['id']
@@ -112,7 +113,7 @@ def delete_fg(fg_id):
 # passent au compte choisi : c'est ce compte qui les voit ensuite.
 # Les farm_id ne changent pas (leur préfixe reste celui du compte d'origine).
 @bp.route('/<int:fg_id>/assign', methods=['PUT'])
-@jwt_required()
+@action_not_denied('farmergroup.assign')
 def assign_fg(fg_id):
     identity = get_jwt_identity()
     admin    = User.query.get(identity['id'])

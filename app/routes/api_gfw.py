@@ -429,7 +429,7 @@ async def farm_eudr_pdf(farm_id):  # <-- Changé en 'async def' pour pouvoir uti
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return jsonify({"error": f"Génération PDF échouée: {str(e)}"}), 500
+        return jsonify({"error": f"PDF generation failed: {str(e)}"}), 500
 
     # 5. Envoi du fichier PDF généré
     return _send_pdf(pdf_bytes, f'EUDR_Report_{farm_id}.pdf')
@@ -602,7 +602,7 @@ def guest_eudr_pdf():
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return jsonify({"error": f"Génération PDF échouée: {str(e)}"}), 500
+        return jsonify({"error": f"PDF generation failed: {str(e)}"}), 500
 
     _log_gfw('guest_eudr_pdf', 'guest', guest_id, agent_id=agent_id)
     return _send_pdf(pdf_bytes, f'EUDR_Report_{guest_id}.pdf', as_attachment=False, browser_safe=True)
@@ -684,7 +684,7 @@ def guest_carbon_pdf():
     except Exception as e:
         import traceback
         traceback.print_exc()
-        return jsonify({"error": f"Génération PDF échouée: {str(e)}"}), 500
+        return jsonify({"error": f"PDF generation failed: {str(e)}"}), 500
 
     _log_gfw('guest_carbon_pdf', 'guest', guest_id, agent_id=agent_id)
     kind = 'Forest_Carbon' if is_forest else 'Farmland_Carbon'

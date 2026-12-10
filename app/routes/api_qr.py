@@ -173,6 +173,12 @@ def generate_pdfs():
                                      f"({len(qr_data_list)} requested)."}), 400
         description = data.get('description', "Automatically generated receipt by Nkusu.")
         qr_type = data.get('qr_type', "default")
+        # Type de tampon décoché pour ce compte (droits détaillés du module QR)
+        from app.utils.permissions import MODULE_ACTIONS, not_denied
+        from app.utils.decorators import load_current_user
+        if qr_type in MODULE_ACTIONS['qr'] and not not_denied(load_current_user(), f'qr.{qr_type}'):
+            return jsonify({"error": f"{qr_type.capitalize()} stamps are not allowed on your account. Ask your administrator.",
+                            "permission": f'qr.{qr_type}'}), 403
 
         receipts, hashes = [], []
         for qr_data in qr_data_list:

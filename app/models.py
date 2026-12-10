@@ -1355,7 +1355,7 @@ class EcoOrderItem(db.Model):
         return {
             'id': self.id,
             'product_id': self.product_id,
-            'product_name': self.product.name if self.product else 'Produit supprimé',
+            'product_name': self.product.name if self.product else 'Deleted product',
             'product_image': (self.product.images[0].public_url
                               if self.product and self.product.images else None),
             'quantity': _f(self.quantity),

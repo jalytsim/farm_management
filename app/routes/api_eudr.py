@@ -317,7 +317,7 @@ def farms_geojson():
 
 
 @api_eudr_bp.route('/validate', methods=['POST'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.submit', f'{DDS_PERMISSION}.amend')
 def validate_statement():
     """
     Vérifie un formulaire avec les mêmes règles que /submit, sans rien envoyer
@@ -340,7 +340,7 @@ def validate_statement():
 
 
 @api_eudr_bp.route('/submit', methods=['POST'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.submit')
 def submit_statement():
     data = request.get_json(silent=True) or {}
     geojson = data.get("geojson")
@@ -445,7 +445,7 @@ def submit_statement():
 
 
 @api_eudr_bp.route('/amend', methods=['POST'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.amend')
 def amend_statement():
     data = request.json
     geojson = data.get("geojson")
@@ -552,7 +552,7 @@ def amend_statement():
     })
 
 @api_eudr_bp.route('/retract/<dds_id>', methods=['DELETE'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.retract')
 def retract_statement(dds_id):
     bad = _bad_dds_id(dds_id)
     if bad:
@@ -594,7 +594,7 @@ def retract_statement(dds_id):
 
 
 @api_eudr_bp.route('/info/by-internal-ref/<reference>', methods=['GET'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.view')
 def get_by_internal_reference(reference):
     from dateutil import parser
     import traceback
@@ -693,7 +693,7 @@ def get_by_internal_reference(reference):
 
 
 @api_eudr_bp.route('/info/by-dds-id/<dds_id>', methods=['GET'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.view')
 def get_by_dds_identifier(dds_id):
     bad = _bad_dds_id(dds_id)
     if bad:
@@ -833,7 +833,7 @@ def get_by_reference_and_verification():
 
 
 @api_eudr_bp.route('/', methods=['GET'])
-@permission_required(DDS_PERMISSION)
+@permission_required(f'{DDS_PERMISSION}.view')
 def list_statements():
     user = load_current_user()
     if not user:

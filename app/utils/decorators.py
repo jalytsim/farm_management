@@ -40,27 +40,50 @@ def admin_required(fn):
     def wrapper(*args, **kwargs):
         user = load_current_user()
         if not user:
-            return jsonify({"msg": "Compte introuvable"}), 401
+            return jsonify({"msg": "Account not found"}), 401
         if not user.is_admin:
-            return jsonify({"msg": "Accès réservé aux administrateurs"}), 403
+            return jsonify({"msg": "Administrators only"}), 403
         return fn(*args, **kwargs)
     return wrapper
 
 
-def permission_required(permission_key):
-    """Autorise si l'utilisateur est admin OU si la clé est activée dans son
-    JSON `permissions` — même logique que ton UserTypeRoute côté React."""
+def permission_required(*keys):
+    """Autorise si l'utilisateur peut faire AU MOINS UNE des clés :
+    'module' (module activé) ou 'module.action' (voir app/utils/permissions.py).
+    Admins toujours autorisés — même logique que UserTypeRoute côté React."""
+    from app.utils.permissions import can
+
     def decorator(fn):
         @wraps(fn)
         @jwt_required()
         def wrapper(*args, **kwargs):
             user = load_current_user()
             if not user:
-                return jsonify({"msg": "Compte introuvable"}), 401
-            if user.is_admin or (user.permissions or {}).get(permission_key):
+                return jsonify({"msg": "Account not found"}), 401
+            if any(can(user, k) for k in keys):
                 return fn(*args, **kwargs)
             return jsonify({
-                "msg": f"Le module « {permission_key} » n'est pas activé sur votre compte"
+                "msg": f"Action not allowed on your account ({' / '.join(keys)}). Ask your administrator.",
+                "permission": keys[0],
             }), 403
+        return wrapper
+    return decorator
+
+
+def action_not_denied(key):
+    """Bloque seulement si l'action `key` ('module.action') a été décochée pour ce compte."""
+    from app.utils.permissions import not_denied
+
+    def decorator(fn):
+        @wraps(fn)
+        @jwt_required()
+        def wrapper(*args, **kwargs):
+            user = load_current_user()
+            if not user:
+                return jsonify({"msg": "Account not found"}), 401
+            if not_denied(user, key):
+                return fn(*args, **kwargs)
+            return jsonify({"msg": f"Action not allowed on your account ({key}). Ask your administrator.",
+                            "permission": key}), 403
         return wrapper
     return decorator

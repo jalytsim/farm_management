@@ -215,7 +215,7 @@ def get_latest_planting_date(farm_id):
               .first())
 
     if not latest: 
-        return jsonify({'msg': 'Aucun enregistrement trouvé'}), 404
+        return jsonify({'msg': 'No record found'}), 404
     # 🔥 Récupération de la culture plantée
     crop = Crop.query.get(latest.crop_id)
     crop_name = crop.name if crop else None

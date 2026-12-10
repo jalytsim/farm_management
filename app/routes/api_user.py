@@ -181,8 +181,11 @@ def update_permissions(user_id):
         return jsonify({'status': 'error', 'message': 'Missing permissions field'}), 400
 
     # On merge avec les permissions existantes pour ne pas écraser des clés inconnues
-    existing = target_user.permissions or {}
-    existing.update(data['permissions'])
+    from app.utils.permissions import is_known
+    incoming = data['permissions'] if isinstance(data['permissions'], dict) else {}
+    existing = dict(target_user.permissions or {})   # copie : SQLAlchemy voit le changement du JSON
+    # Seules les clés du catalogue (module ou module.action) sont enregistrées ; les autres sont ignorées
+    existing.update({k: bool(v) for k, v in incoming.items() if is_known(k)})
     target_user.permissions = existing
     db.session.commit()
 

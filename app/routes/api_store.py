@@ -1,3 +1,4 @@
+from app.utils.decorators import action_not_denied
 # app/routes/api_store.py
 # =============================================================================
 #  Magasins et entrepôts.
@@ -124,7 +125,7 @@ def get_stores():
 
 # ── CREATE store ─────────────────────────────────────────────────────────────
 @api_store_bp.route('/create', methods=['POST'])
-@jwt_required()
+@action_not_denied('store.stores')
 def create_store():
     user = _current_user()
     data = request.get_json(silent=True) or {}
@@ -159,7 +160,7 @@ def create_store():
 
 # ── EDIT store ───────────────────────────────────────────────────────────────
 @api_store_bp.route('/<int:id>/edit', methods=['PUT'])
-@jwt_required()
+@action_not_denied('store.stores')
 def edit_store(id):
     user  = _current_user()
     store = Store.query.get_or_404(id)
@@ -206,7 +207,7 @@ def get_store(id):
 
 # ── DELETE store ─────────────────────────────────────────────────────────────
 @api_store_bp.route('/<int:id>/delete', methods=['DELETE'])
-@jwt_required()
+@action_not_denied('store.stores')
 def delete_store(id):
     user  = _current_user()
     store = Store.query.get_or_404(id)

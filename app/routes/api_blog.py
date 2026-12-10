@@ -200,4 +200,4 @@ def delete_post(post_id):
     _delete_content(post_id)
     _delete_cover_file(meta.get('cover_image'))
     _delete_meta(post_id)
-    return jsonify({'msg': 'Article supprimé.'})
+    return jsonify({'msg': 'Article deleted.'})
