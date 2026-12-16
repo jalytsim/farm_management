@@ -13,7 +13,7 @@ from flask import jsonify, request
 from flask_jwt_extended import get_jwt_identity, verify_jwt_in_request
 
 from app.models import User
-from app.utils.feature_payment_utils import has_guest_access, has_user_access
+from app.utils.feature_payment_utils import consume_feature_usage, has_guest_access, has_user_access
 
 
 def current_user():
@@ -53,3 +53,37 @@ def check_guest_report_access(feature_name, phone=None):
     if not has_guest_access(phone, feature_name):
         return jsonify({"error": "No active paid access for this phone number"}), 403
     return None
+
+
+def _priced(feature_name):
+    from app.models import FeaturePrice
+    return FeaturePrice.query.filter_by(feature_name=feature_name).first() is not None
+
+
+def paid_feature_denied(feature_name):
+    """
+    Fonctionnalité payante pour un compte (rapport, export…) : None si
+    l'utilisateur peut générer — admin, fonctionnalité sans prix (rien à payer)
+    ou accès payé encore ouvert —, sinon une réponse 402 que le front transforme
+    en fenêtre de paiement. Appeler `charge_paid_feature` une fois le fichier
+    produit : un échec de génération ne coûte pas d'usage.
+    """
+    user = current_user()
+    if user is None:
+        return jsonify({"error": "Authentication required"}), 401
+    if user.is_admin or not _priced(feature_name) or has_user_access(user.id, feature_name):
+        return None
+    from app.utils.feature_payment_utils import feature_label
+    return jsonify({
+        "error": f"{feature_label(feature_name)} is a paid feature: pay to generate it.",
+        "payment_required": True,
+        "feature": feature_name,
+    }), 402
+
+
+def charge_paid_feature(feature_name):
+    """Compte un usage de l'accès payé (rien pour un admin ou une fonctionnalité sans prix)."""
+    user = current_user()
+    if user is None or user.is_admin or not _priced(feature_name):
+        return
+    consume_feature_usage(user.id, feature_name)

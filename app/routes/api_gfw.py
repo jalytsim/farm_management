@@ -11,7 +11,7 @@ from sqlalchemy import func
 from app import db
 
 from app.utils.stored_reports import attach_stored_report, send_stored_report
-from app.utils.report_access import check_owner_access, check_guest_report_access
+from app.utils.report_access import check_owner_access, check_guest_report_access, paid_feature_denied, charge_paid_feature
 from app.utils.pdf_reports import (
     build_eudr_farm_pdf,
     build_eudr_forest_pdf,
@@ -407,7 +407,7 @@ async def farm_eudr_pdf(farm_id):  # <-- Changé en 'async def' pour pouvoir uti
     farm = Farm.query.filter_by(farm_id=farm_id).first()
     if not farm:
         return jsonify({"error": "Farm not found"}), 404
-    denied = check_owner_access(farm, 'farm')
+    denied = check_owner_access(farm, 'farm') or paid_feature_denied('reportfarmer')
     if denied:
         return denied
 
@@ -431,7 +431,8 @@ async def farm_eudr_pdf(farm_id):  # <-- Changé en 'async def' pour pouvoir uti
         traceback.print_exc()
         return jsonify({"error": f"PDF generation failed: {str(e)}"}), 500
 
-    # 5. Envoi du fichier PDF généré
+    # 5. Envoi du fichier PDF généré (un usage du rapport payé)
+    charge_paid_feature('reportfarmer')
     return _send_pdf(pdf_bytes, f'EUDR_Report_{farm_id}.pdf')
 
 
@@ -483,7 +484,7 @@ async def carbon_farm_pdf(farm_id):
     farm = Farm.query.filter_by(farm_id=farm_id).first()
     if not farm:
         return jsonify({"error": "Farm not found"}), 404
-    denied = check_owner_access(farm, 'farm')
+    denied = check_owner_access(farm, 'farm') or paid_feature_denied('reportcarbon')
     if denied:
         return denied
 
@@ -505,6 +506,7 @@ async def carbon_farm_pdf(farm_id):
         import traceback; traceback.print_exc()
         return jsonify({"error": str(e)}), 500
 
+    charge_paid_feature('reportcarbon')
     return _send_pdf(pdf_bytes, f'Carbon_Farm_Report_{farm_id}.pdf')
 
 

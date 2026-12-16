@@ -179,6 +179,12 @@ def generate_pdfs():
         if qr_type in MODULE_ACTIONS['qr'] and not not_denied(load_current_user(), f'qr.{qr_type}'):
             return jsonify({"error": f"{qr_type.capitalize()} stamps are not allowed on your account. Ask your administrator.",
                             "permission": f'qr.{qr_type}'}), 403
+        # Reçus d'export : fonctionnalité payante (un usage par PDF)
+        if qr_type == 'export':
+            from app.utils.report_access import paid_feature_denied
+            denied = paid_feature_denied('qrexport')
+            if denied:
+                return denied
 
         receipts, hashes = [], []
         for qr_data in qr_data_list:
@@ -190,6 +196,9 @@ def generate_pdfs():
 
         html_content = prepare_multi_receipt_html(receipts)
         pdf_buffer = generate_pdf_with_playwright(html_content)
+        if qr_type == 'export':
+            from app.utils.report_access import charge_paid_feature
+            charge_paid_feature('qrexport')
 
         # En mémoire : le fichier temporaire d'avant n'était jamais supprimé
         resp = send_file(io.BytesIO(pdf_buffer), as_attachment=True,
