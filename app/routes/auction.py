@@ -13,11 +13,13 @@
 #  Les messages renvoyés à l'utilisateur sont en anglais, comme le reste du site.
 # =============================================================================
 
+import time
 import traceback
 from decimal import Decimal, InvalidOperation
 from datetime import datetime, timedelta
 
-from flask import Blueprint, jsonify, request, redirect
+import requests
+from flask import Blueprint, jsonify, request, redirect, current_app
 from flask_jwt_extended import jwt_required
 
 from app import db
@@ -28,6 +30,7 @@ from app.models import (
 from app.utils.dpo_payment import DPOPayment
 from app.utils.decorators import admin_required, current_user_id
 from app.utils.site_url import site_url
+from app.utils.fx import to_ugx
 
 bp = Blueprint('auction', __name__, url_prefix='/api/auction')
 
@@ -259,7 +262,71 @@ def my_lot_status(id):
         'next_min_bid': float(lot.next_min_bid),
         'registration': reg.to_dict() if reg else None,
         'can_bid': (lot.auction.access_mode == 'open') or bool(reg and reg.can_bid),
+        # Lot remporté : la commande à payer et son échéance
+        'won_order': _won_order(lot, uid),
     })
+
+
+def _won_order(lot, uid):
+    if lot.winner_user_id != uid or not lot.order_id or lot.status not in ('awaiting_payment', 'sold'):
+        return None
+    order = EcoOrder.query.get(lot.order_id)
+    if not order:
+        return None
+    return {
+        'id': order.id, 'status': order.status,
+        'total_amount': float(order.total_amount), 'currency': order.currency,
+        'payment_due_at': lot.payment_due_at.isoformat() if lot.payment_due_at else None,
+    }
+
+
+# =============================================================================
+#  MOBILE MONEY (passerelle Nkusu IO, la même que la boutique et les rapports)
+#  IO ne prélève qu'en UGX : le montant est converti au taux du jour.
+# =============================================================================
+
+def _msisdn(phone):
+    return ''.join(ch for ch in (phone or '') if ch.isdigit())
+
+
+def _request_mobile_money(amount, currency, msisdn, txn_id):
+    """Envoie la demande sur le téléphone. Renvoie (payload, erreur, code HTTP)."""
+    ugx, rate = to_ugx(amount, currency)
+    if ugx is None:
+        return None, "Exchange rate unavailable, please pay by card (DPO)", 400
+    try:
+        res = requests.post(
+            current_app.config["MOBILE_MONEY_API_URL"],
+            params={"amount": ugx, "msisdn": msisdn, "txnId": txn_id},
+            verify=current_app.config["MOBILE_MONEY_VERIFY_SSL"],
+            timeout=15,
+        )
+    except requests.RequestException:
+        return None, "Mobile Money provider unreachable", 502
+    if res.status_code >= 400:
+        return None, res.text or "Mobile Money request rejected", 400
+    return {"success": True, "payment_method": "mobile_money", "txn_id": txn_id, "msg": res.text,
+            "amount": float(amount), "currency": currency,
+            "charged_amount": float(ugx), "charged_currency": "UGX",
+            "exchange_rate": float(rate)}, None, 200
+
+
+def _mobile_money_status(txn_id):
+    """'paid' | 'failed' | 'pending' selon la passerelle."""
+    try:
+        res = requests.get(
+            f"{current_app.config['MOBILE_MONEY_STATUS_URL']}/{txn_id}",
+            verify=current_app.config["MOBILE_MONEY_VERIFY_SSL"],
+            timeout=15,
+        )
+    except requests.RequestException:
+        return 'pending'
+    text = res.text.strip().lower()
+    if "success" in text or "confirmed" in text:
+        return 'paid'
+    if "failed" in text or "rejected" in text:
+        return 'failed'
+    return 'pending'
 
 
 # =============================================================================
@@ -467,9 +534,27 @@ def pay_deposit(id):
         return jsonify({"msg": "No deposit is required for this auction"}), 400
 
     data = request.get_json() or {}
+    currency = reg.deposit_currency or reg.auction.currency
+    method = (data.get('payment_method') or 'dpo').lower()
+    if method not in ('dpo', 'mobile_money'):
+        return jsonify({"success": False, "error": f"Unknown payment method: {method}"}), 400
+
+    if method == 'mobile_money':
+        msisdn = _msisdn(data.get('phone_number') or reg.contact_phone)
+        if len(msisdn) < 9:
+            return jsonify({"success": False, "error": "A valid phone number is required for Mobile Money"}), 400
+        # Référence Mobile Money rangée dans dpo_trans_ref (« référence de paiement »)
+        txn_id = f"NKUDEP{reg.id}T{int(time.time())}"
+        reg.dpo_trans_ref = txn_id
+        db.session.commit()
+        payload, error, code = _request_mobile_money(reg.deposit_amount, currency, msisdn, txn_id)
+        if error:
+            return jsonify({"success": False, "error": error}), code
+        return jsonify(payload), 200
+
     result = DPOPayment().create_payment_token(
         amount=float(reg.deposit_amount),
-        currency=reg.deposit_currency or reg.auction.currency,
+        currency=currency,
         reference=f"NKU-DEPOSIT-{reg.id}",
         description=f"Nkusu Services - Auction deposit NKU-DEPOSIT-{reg.id}",
         redirect_url=f"{site_url()}/api/auction/deposit/success",
@@ -530,6 +615,28 @@ def verify_deposit(trans_token):
             return jsonify({"success": True, "status": "paid",
                             "registration": reg.to_dict()}), 200
 
+        return jsonify({"success": False, "status": "pending"}), 202
+    except Exception:
+        db.session.rollback()
+        traceback.print_exc()
+        return jsonify({"success": False, "status": "pending"}), 202
+
+
+@bp.route('/deposit/mobile/status/<txn_id>', methods=['GET'])
+def deposit_mobile_status(txn_id):
+    """Polling Mobile Money de la caution : 200 'paid' / 'failed', sinon 202 'pending'."""
+    try:
+        reg = AuctionRegistration.query.filter_by(dpo_trans_ref=txn_id).first()
+        if not reg:
+            return jsonify({"success": False, "status": "pending"}), 202
+        if reg.deposit_status == 'held':
+            return jsonify({"success": True, "status": "paid", "registration": reg.to_dict()}), 200
+        status = _mobile_money_status(txn_id)
+        if status == 'paid':
+            reg = _confirm_deposit(reg.id)
+            return jsonify({"success": True, "status": "paid", "registration": reg.to_dict()}), 200
+        if status == 'failed':
+            return jsonify({"success": False, "status": "failed"}), 200
         return jsonify({"success": False, "status": "pending"}), 202
     except Exception:
         db.session.rollback()
@@ -1036,11 +1143,33 @@ def pay_awarded_order(order_id):
     order = EcoOrder.query.get_or_404(order_id)
     if order.user_id != uid:
         return jsonify({"msg": "This order is not yours"}), 403
+    # Un essai échoué se relance : la commande redevient en attente
+    if order.status == 'payment_failed':
+        order.status = 'pending'
     if order.status != 'pending':
         return jsonify({"msg": f"This order is already '{order.status}'"}), 409
 
     if data.get('shipping_address'):
         order.shipping_address = data['shipping_address']
+
+    method = (data.get('payment_method') or 'dpo').lower()
+    if method not in ('dpo', 'mobile_money'):
+        return jsonify({"success": False, "error": f"Unknown payment method: {method}"}), 400
+    if method == 'mobile_money':
+        msisdn = _msisdn(data.get('phone_number') or order.guest_phone)
+        if len(msisdn) < 9:
+            return jsonify({"success": False, "error": "A valid phone number is required for Mobile Money"}), 400
+        # Vérifié ensuite par /api/ecommerce/checkout/mobile/status/<txn_id>,
+        # qui confirme la commande et passe le lot en 'sold'.
+        txn_id = f"NKUSHOP{order.id}T{int(time.time())}"
+        order.payment_method = 'mobile_money'
+        order.dpo_trans_ref = txn_id
+        db.session.commit()
+        payload, error, code = _request_mobile_money(order.total_amount, order.currency, msisdn, txn_id)
+        if error:
+            return jsonify({"success": False, "error": error}), code
+        return jsonify({**payload, "order_id": order.id}), 200
+    order.payment_method = 'dpo'
 
     result = DPOPayment().create_payment_token(
         amount=float(order.total_amount), currency=order.currency,

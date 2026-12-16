@@ -722,9 +722,13 @@ class FeaturePrice(db.Model):
         return fallback.price if fallback else None
 
     def to_dict(self):
+        from app.utils.paid_features import PAID_FEATURES   # catalogue : libellé lisible
+        entry = PAID_FEATURES.get(self.feature_name) or {}
         return {
             'id': self.id,
             'feature_name': self.feature_name,
+            'label': entry.get('label') or self.feature_name,
+            'description': self.description or entry.get('description'),
             'duration_days': self.duration_days,
             'usage_limit': self.usage_limit,
             'default_currency': self.default_currency,

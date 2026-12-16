@@ -5,6 +5,7 @@ from sqlalchemy.exc import IntegrityError
 from flask import current_app
 from app.models import PaidFeatureAccess, FeaturePrice, db
 from app.utils.fx import MOBILE_MONEY_CURRENCY, convert, to_ugx
+from app.utils.paid_features import PAID_FEATURES
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,8 @@ PAYMENT_METHOD_LABELS = {
 def feature_label(feature_name, feature=None):
     if feature_name in FEATURE_LABELS:
         return FEATURE_LABELS[feature_name]
+    if feature_name in PAID_FEATURES:
+        return PAID_FEATURES[feature_name]['label']
     if feature is not None and feature.description and len(feature.description) <= 60:
         return feature.description.strip()
     label = (feature_name or 'Unknown feature').replace('_', ' ').replace('-', ' ')

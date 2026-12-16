@@ -472,11 +472,26 @@ def list_my_payments():
     identity = get_jwt_identity()
     user_id = identity['id'] if isinstance(identity, dict) else identity
 
-    results = PaidFeatureAccess.query.filter_by(user_id=user_id).all()
+    from app.utils.paid_features import PAID_FEATURES
+    from app.utils.feature_payment_utils import feature_label
+    results = (PaidFeatureAccess.query.filter_by(user_id=user_id)
+               .order_by(PaidFeatureAccess.created_at.desc()).all())
     features_by_name = {f.feature_name: f for f in FeaturePrice.query.all()}
+    now = datetime.utcnow()
 
+    def is_open(a):
+        return (a.payment_status == 'success'
+                and (a.access_expires_at is None or a.access_expires_at > now)
+                and (a.usage_left is None or a.usage_left > 0))
+
+    # « Mes achats » : libellé lisible, où rouvrir l'achat, et s'il est encore ouvert
     return jsonify([
         {
+            "id": a.id,
+            "label": feature_label(a.feature_name, features_by_name.get(a.feature_name)),
+            "where": (PAID_FEATURES.get(a.feature_name) or {}).get('where', []),
+            "active": is_open(a),
+            "created_at": a.created_at.isoformat() if a.created_at else None,
             "feature": a.feature_name,
             "narrative": payment_narrative(a, features_by_name),
             "txn_id": a.txn_id,
