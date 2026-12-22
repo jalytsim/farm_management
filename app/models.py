@@ -699,6 +699,108 @@ class PaidFeatureAccess(db.Model):
     def __repr__(self):
         return f'<PaidFeatureAccess {self.feature_name} - {self.payment_status}>'
 
+class PaymentCharge(db.Model):
+    """Paiement à montant libre demandé par une application partenaire (2tume…).
+
+    Contrairement à PaidFeatureAccess (prix fixe d'une fonctionnalité), le
+    montant vient du serveur du partenaire, authentifié par sa clé
+    (PAYMENT_PARTNERS) : jamais du navigateur. Le navigateur ne connaît que
+    `token`, qui permet de payer cette charge-là et rien d'autre.
+    Une charge peut avoir plusieurs tentatives (Mobile Money échoué, puis carte…).
+    """
+    __tablename__ = 'paymentcharge'
+    id = db.Column(db.Integer, primary_key=True)
+    token = db.Column(db.String(64), unique=True, nullable=False, index=True)
+    partner = db.Column(db.String(50), nullable=False, index=True)
+    reference = db.Column(db.String(100), nullable=False, index=True)   # référence du partenaire
+    description = db.Column(db.String(255), nullable=False)
+    amount = db.Column(db.Numeric(14, 2), nullable=False)
+    currency = db.Column(db.String(10), nullable=False)
+    # pending | paid | cancelled | expired
+    status = db.Column(db.String(20), nullable=False, default='pending', index=True)
+    customer_name = db.Column(db.String(150), nullable=True)
+    customer_phone = db.Column(db.String(20), nullable=True)
+    customer_email = db.Column(db.String(255), nullable=True)
+    return_url = db.Column(db.String(500), nullable=True)     # page du partenaire après la carte DPO
+    callback_url = db.Column(db.String(500), nullable=True)   # webhook signé quand la charge est payée
+    meta = db.Column(db.JSON, nullable=True)
+    paid_method = db.Column(db.String(30), nullable=True)
+    paid_amount = db.Column(db.Numeric(14, 2), nullable=True)  # ce qui a été prélevé (devise du moyen)
+    paid_currency = db.Column(db.String(10), nullable=True)
+    paid_at = db.Column(db.DateTime, nullable=True)
+    callback_sent_at = db.Column(db.DateTime, nullable=True)
+    expires_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    attempts = db.relationship('PaymentChargeAttempt', backref='charge', lazy=True,
+                               order_by='PaymentChargeAttempt.id', cascade='all, delete-orphan')
+
+    @property
+    def is_expired(self):
+        return self.status == 'pending' and self.expires_at is not None and self.expires_at < datetime.utcnow()
+
+    def public_status(self):
+        if self.status == 'pending' and self.is_expired:
+            return 'expired'
+        return self.status
+
+    def to_public(self):
+        """Ce que voit le navigateur qui paie : ni callback, ni métadonnées."""
+        return {
+            'token': self.token,
+            'partner': self.partner,
+            'description': self.description,
+            'amount': float(self.amount),
+            'currency': self.currency,
+            'status': self.public_status(),
+            'customer_name': self.customer_name,
+            'customer_phone': self.customer_phone,
+            'customer_email': self.customer_email,
+            'paid_at': self.paid_at.isoformat() if self.paid_at else None,
+            'expires_at': self.expires_at.isoformat() if self.expires_at else None,
+        }
+
+    def to_partner(self):
+        """Ce que voit le serveur du partenaire."""
+        data = self.to_public()
+        data.update({
+            'id': self.id,
+            'reference': self.reference,
+            'meta': self.meta,
+            'paid_method': self.paid_method,
+            'paid_amount': float(self.paid_amount) if self.paid_amount is not None else None,
+            'paid_currency': self.paid_currency,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'attempts': [a.to_dict() for a in self.attempts],
+        })
+        return data
+
+
+class PaymentChargeAttempt(db.Model):
+    __tablename__ = 'paymentchargeattempt'
+    id = db.Column(db.Integer, primary_key=True)
+    charge_id = db.Column(db.Integer, db.ForeignKey('paymentcharge.id'), nullable=False, index=True)
+    method = db.Column(db.String(30), nullable=False)          # mobile_money | dpo | cybersource
+    txn_id = db.Column(db.String(100), unique=True, nullable=False)
+    dpo_trans_token = db.Column(db.String(100), unique=True, nullable=True)
+    provider_ref = db.Column(db.String(100), nullable=True)    # réf. DPO / id Cybersource
+    amount = db.Column(db.Numeric(14, 2), nullable=False)      # montant prélevé par ce moyen
+    currency = db.Column(db.String(10), nullable=False)
+    phone = db.Column(db.String(20), nullable=True)
+    # pending | processing | success | failed | review | error
+    status = db.Column(db.String(20), nullable=False, default='pending')
+    last_checked_at = db.Column(db.DateTime, nullable=True)
+    verified_at = db.Column(db.DateTime, nullable=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False)
+
+    def to_dict(self):
+        return {
+            'method': self.method, 'txn_id': self.txn_id, 'status': self.status,
+            'amount': float(self.amount), 'currency': self.currency,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+        }
+
+
 class FeaturePrice(db.Model):
     __tablename__ = 'featureprice'
     id = db.Column(db.Integer, primary_key=True)

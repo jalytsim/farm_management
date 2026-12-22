@@ -64,6 +64,16 @@ class Config:
     DPO_COMPANY_TOKEN = os.getenv('DPO_COMPANY_TOKEN')
     DPO_SERVICE_TYPE = os.getenv('DPO_SERVICE_TYPE')
 
+    # ── Paiements à montant libre des applications partenaires ───────────────
+    # PAYMENT_PARTNERS="2tume:<clé secrète longue>,autre:<clé>" : le serveur du
+    # partenaire crée des charges avec l'en-tête X-Payment-Key, et la même clé
+    # signe le webhook (X-Nkusu-Signature). Vide = API des charges fermée.
+    PAYMENT_PARTNERS = {
+        name.strip(): key.strip()
+        for name, _, key in (p.partition(':') for p in os.getenv('PAYMENT_PARTNERS', '').split(','))
+        if name.strip() and key.strip()
+    }
+
     # ── Cybersource (Unified Checkout) : cartes, fonctionnalités payantes ────
     # CYBERSOURCE_ENV : 'test' (apitest.cybersource.com) ou 'production'.
     CYBERSOURCE_ENV = os.getenv('CYBERSOURCE_ENV', 'test')
